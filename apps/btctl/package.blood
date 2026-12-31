@@ -1,0 +1,13 @@
+/// `btctl`: a small command-line tool over `pkg/bluetooth`: list adapters, scan, inspect GATT,
+/// read, write and watch characteristics, and talk to Classic RFCOMM serial devices.
+Package {
+    name: "btctl"
+    src: "."
+    entry: "btctl.main"
+    caps: [.Env, .Stdio]
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "bluetooth", caps: [.Env], allow_ffi: true }
+        Dep { name: "dbus", caps: [.Env], allow_ffi: true }
+    ]
+}

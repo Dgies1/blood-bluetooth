@@ -1,0 +1,69 @@
+/// Bluetooth device addresses (`BD_ADDR`).
+namespace bluetooth
+
+/// A 48-bit Bluetooth device address, `octets[0]` being the first pair of its text form.
+@derive(Copy, Eq, Show)
+pub struct Address {
+    pub octets: [u8; 6],
+}
+
+priv fn hex_val(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    if c >= 'a' && c <= 'f' { return .Some(c - 'a' + 10) }
+    if c >= 'A' && c <= 'F' { return .Some(c - 'A' + 10) }
+    .None
+}
+
+/// Parses `"AA:BB:CC:DD:EE:FF"`; `-` or `_` may stand in for `:`.
+pub fn Address.parse(s: str) -> Address fails { Error } {
+    if s.len() != 17 { fail Error.BadAddress(s.clone()) }
+    let a = Address { octets: [0; 6] }
+    for i in 0..6 {
+        let at = i * 3
+        let .Some(hi) = hex_val(s.byte(at)) else { fail Error.BadAddress(s.clone()) }
+        let .Some(lo) = hex_val(s.byte(at + 1)) else { fail Error.BadAddress(s.clone()) }
+        if i < 5 {
+            let sep = s.byte(at + 2)
+            if sep != ':' && sep != '-' && sep != '_' { fail Error.BadAddress(s.clone()) }
+        }
+        a.octets[i] = hi * 16 + lo
+    }
+    a
+}
+
+priv fn push_hex(mut out: str, b: u8) {
+    let digits = "0123456789ABCDEF"
+    let hi = (b >> 4).to_u64()
+    let lo = (b & 15).to_u64()
+    out.push(digits[hi..hi + 1])
+    out.push(digits[lo..lo + 1])
+}
+
+/// The address as `"AA:BB:CC:DD:EE:FF"` (upper case, as BlueZ writes it).
+pub fn Address.text(a: Address) -> str {
+    let out = ""
+    for i in 0..6 {
+        if i > 0 { out.push(":") }
+        push_hex(mut out, a.octets[i])
+    }
+    out
+}
+
+/// The address in a BlueZ device path such as `/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF`.
+pub fn Address.from_device_path(path: str) -> Option<Address> {
+    let at = try { path.find("/dev_")? } catch { NotFound => return .None }
+    if path.len() < at + 5 + 17 { return .None }
+    let s: str = path[at + 5..at + 5 + 17].clone()
+    (try Address.parse(s)).ok()
+}
+
+/// The BlueZ object path of device `a` on `adapter` (such as `/org/bluez/hci0`).
+pub fn device_path(adapter: str, a: Address) -> str {
+    let out = adapter.clone()
+    out.push("/dev_")
+    for i in 0..6 {
+        if i > 0 { out.push("_") }
+        push_hex(mut out, a.octets[i])
+    }
+    out
+}

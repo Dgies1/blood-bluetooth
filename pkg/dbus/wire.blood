@@ -1,0 +1,371 @@
+/// D-Bus binary marshalling: values to and from wire bytes under a signature, and whole messages
+/// with their header fields. Encodes little-endian; decodes both byte orders.
+namespace dbus
+
+/// Longest message the spec allows (128 MiB).
+pub const MAX_MESSAGE: u64 = 134_217_728
+/// Longest array payload the spec allows (64 MiB).
+pub const MAX_ARRAY: u64 = 67_108_864
+/// Deepest container nesting accepted (32 arrays plus 32 structs).
+pub const MAX_DEPTH: u64 = 64
+/// Longest signature the spec allows.
+pub const MAX_SIGNATURE: u64 = 255
+
+/// Why bytes or values could not be marshalled.
+@derive(Eq, Show)
+pub enum WireError {
+    /// The signature is not a valid sequence of complete types.
+    BadSignature(str),
+    /// The bytes end before the value does.
+    Truncated,
+    /// The bytes break a wire rule (padding, bool, length, UTF-8, byte order).
+    Malformed(str),
+    /// Nesting passed [[MAX_DEPTH]].
+    TooDeep,
+    /// A message, array or signature passed its limit.
+    TooLarge,
+    /// A value does not match the signature it is marshalled under.
+    Mismatch { expected: str, got: str },
+}
+
+// ---- signatures --------------------------------------------------------------------------
+
+/// The wire alignment of the type that starts with `c`.
+priv fn align_of(c: u8) -> u64 {
+    match c {
+        'y' | 'g' | 'v' => 1,
+        'n' | 'q' => 2,
+        'b' | 'i' | 'u' | 's' | 'o' | 'a' | 'h' => 4,
+        _ => 8,
+    }
+}
+
+priv fn is_basic(c: u8) -> bool {
+    match c {
+        'y' | 'b' | 'n' | 'q' | 'i' | 'u' | 'x' | 't' | 'd' | 's' | 'o' | 'g' | 'h' => true,
+        _ => false,
+    }
+}
+
+/// The index just past the one complete type that starts at `at` in `sig`.
+priv fn type_end(sig: str, at: u64, depth: u64) -> u64 fails { WireError } {
+    if depth > MAX_DEPTH { fail WireError.TooDeep }
+    if at >= sig.len() { fail WireError.BadSignature(sig.clone()) }
+    let c = sig.byte(at)
+    if is_basic(c) || c == 'v' { return at + 1 }
+    if c == 'a' {
+        if at + 1 < sig.len() && sig.byte(at + 1) == '{' {
+            if at + 2 >= sig.len() || !is_basic(sig.byte(at + 2)) { fail WireError.BadSignature(sig.clone()) }
+            let v_end = type_end(sig, at + 3, depth + 1)?
+            if v_end >= sig.len() || sig.byte(v_end) != '}' { fail WireError.BadSignature(sig.clone()) }
+            return v_end + 1
+        }
+        return type_end(sig, at + 1, depth + 1)?
+    }
+    if c == '(' {
+        let i = at + 1
+        if i < sig.len() && sig.byte(i) == ')' { fail WireError.BadSignature(sig.clone()) }
+        loop {
+            if i >= sig.len() { fail WireError.BadSignature(sig.clone()) }
+            if sig.byte(i) == ')' { return i + 1 }
+            i = type_end(sig, i, depth + 1)?
+        }
+    }
+    fail WireError.BadSignature(sig.clone())
+}
+
+/// The complete types of `sig` in order: `"sa{sv}u"` gives `["s", "a{sv}", "u"]`.
+pub fn split_signature(sig: str) -> Vec<str> fails { WireError } {
+    if sig.len() > MAX_SIGNATURE { fail WireError.TooLarge }
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < sig.len() {
+        let end = type_end(sig, i, 0)?
+        out.push(sig[i..end].clone())
+        i = end
+    }
+    out
+}
+
+// ---- encoding ----------------------------------------------------------------------------
+
+priv fn pad(mut b: std.bytes.Bytes, align: u64) {
+    while b.len() % align != 0 { b.push_byte(0) }
+}
+
+priv fn put_string(mut b: std.bytes.Bytes, s: str) fails { WireError } {
+    if s.len() > std.u32.MAX.to_u64() { fail WireError.TooLarge }
+    pad(mut b, 4)
+    b.push_u32_le(s.len().to_u32())
+    b.push_str(s)
+    b.push_byte(0)
+}
+
+priv fn put_sig(mut b: std.bytes.Bytes, s: str) fails { WireError } {
+    if s.len() > MAX_SIGNATURE { fail WireError.TooLarge }
+    b.push_byte(s.len().to_u8())
+    b.push_str(s)
+    b.push_byte(0)
+}
+
+priv fn check_sig(expected: str, v: Value) fails { WireError } {
+    let got = v.signature()
+    if got != expected { fail WireError.Mismatch { expected: expected.clone(), got } }
+}
+
+/// Appends `v` to `b`, aligning relative to the start of `b` (a message, or an 8-aligned body).
+pub fn put_value(mut b: std.bytes.Bytes, v: Value) fails { WireError } {
+    put_at(mut b, v, 0)?
+}
+
+priv fn put_at(mut b: std.bytes.Bytes, v: Value, depth: u64) fails { WireError } {
+    if depth > MAX_DEPTH { fail WireError.TooDeep }
+    match v {
+        .Byte(x) => b.push_byte(x),
+        .Bool(x) => {
+            pad(mut b, 4)
+            b.push_u32_le(if x { 1 } else { 0 })
+        },
+        .I16(x) => {
+            pad(mut b, 2)
+            b.push_u16_le(x.to_u16())
+        },
+        .U16(x) => {
+            pad(mut b, 2)
+            b.push_u16_le(x)
+        },
+        .I32(x) => {
+            pad(mut b, 4)
+            b.push_u32_le(x.to_u32())
+        },
+        .U32(x) | .Fd(x) => {
+            pad(mut b, 4)
+            b.push_u32_le(x)
+        },
+        .I64(x) => {
+            pad(mut b, 8)
+            b.push_u64_le(x.to_u64())
+        },
+        .U64(x) => {
+            pad(mut b, 8)
+            b.push_u64_le(x)
+        },
+        .Double(x) => {
+            pad(mut b, 8)
+            b.push_u64_le(std.f64.to_bits(x))
+        },
+        .Str(s) | .Path(s) => put_string(mut b, s)?,
+        .Sig(s) => put_sig(mut b, s)?,
+        .Variant(inner) => {
+            let iv = inner.view()
+            let s = iv.signature()
+            let _ = split_signature(s)?
+            put_sig(mut b, s)?
+            put_at(mut b, iv, depth + 1)?
+        },
+        .Struct(fields) => {
+            if fields.is_empty() { fail WireError.BadSignature("()") }
+            pad(mut b, 8)
+            for f in fields { put_at(mut b, f, depth + 1)? }
+        },
+        .Array(a) => {
+            let _ = split_signature(a.elem)?
+            pad(mut b, 4)
+            let len_at = b.len()
+            b.push_u32_le(0)
+            pad(mut b, align_of(a.elem.byte(0)))
+            let start = b.len()
+            for item in a.items {
+                check_sig(a.elem, item)?
+                put_at(mut b, item, depth + 1)?
+            }
+            patch_len(mut b, len_at, b.len() - start)?
+        },
+        .Dict(d) => {
+            let entry_sig = "{${d.key}${d.value}}"
+            let _ = split_signature("a$entry_sig")?
+            pad(mut b, 4)
+            let len_at = b.len()
+            b.push_u32_le(0)
+            pad(mut b, 8)
+            let start = b.len()
+            for e in d.entries {
+                check_sig(d.key, e.key)?
+                check_sig(d.value, e.value)?
+                pad(mut b, 8)
+                put_at(mut b, e.key, depth + 1)?
+                put_at(mut b, e.value, depth + 1)?
+            }
+            patch_len(mut b, len_at, b.len() - start)?
+        },
+    }
+}
+
+priv fn patch_len(mut b: std.bytes.Bytes, at: u64, n: u64) fails { WireError } {
+    if n > MAX_ARRAY { fail WireError.TooLarge }
+    let x = n.to_u32()
+    b.set(at, (x & 0xff).to_u8())
+    b.set(at + 1, ((x >> 8) & 0xff).to_u8())
+    b.set(at + 2, ((x >> 16) & 0xff).to_u8())
+    b.set(at + 3, (x >> 24).to_u8())
+}
+
+// ---- decoding ----------------------------------------------------------------------------
+
+/// A read position over wire bytes: `pos` counts from the start of the message, so alignment
+/// is measured from there; `big` is the message's byte order.
+@derive(Copy)
+pub struct Reader {
+    pub pos: u64,
+    pub big: bool = false,
+}
+
+priv fn skip_pad(buf: [u8], mut r: Reader, align: u64) fails { WireError } {
+    while r.pos % align != 0 {
+        if r.pos >= buf.len() { fail WireError.Truncated }
+        if buf[r.pos] != 0 { fail WireError.Malformed("nonzero padding") }
+        r.pos += 1
+    }
+}
+
+priv fn need(buf: [u8], r: Reader, n: u64) fails { WireError } {
+    if n > buf.len() || r.pos > buf.len() - n { fail WireError.Truncated }
+}
+
+priv fn get_u8(buf: [u8], mut r: Reader) -> u8 fails { WireError } {
+    need(buf, r, 1)?
+    let x = buf[r.pos]
+    r.pos += 1
+    x
+}
+
+priv fn get_u16(buf: [u8], mut r: Reader) -> u16 fails { WireError } {
+    skip_pad(buf, mut r, 2)?
+    need(buf, r, 2)?
+    let x = if r.big { std.bytes.load_u16_be(buf, r.pos) } else { std.bytes.load_u16_le(buf, r.pos) }
+    r.pos += 2
+    x
+}
+
+priv fn get_u32(buf: [u8], mut r: Reader) -> u32 fails { WireError } {
+    skip_pad(buf, mut r, 4)?
+    need(buf, r, 4)?
+    let x = if r.big { std.bytes.load_u32_be(buf, r.pos) } else { std.bytes.load_u32_le(buf, r.pos) }
+    r.pos += 4
+    x
+}
+
+priv fn get_u64(buf: [u8], mut r: Reader) -> u64 fails { WireError } {
+    skip_pad(buf, mut r, 8)?
+    need(buf, r, 8)?
+    let x = if r.big { std.bytes.load_u64_be(buf, r.pos) } else { std.bytes.load_u64_le(buf, r.pos) }
+    r.pos += 8
+    x
+}
+
+priv fn get_text(buf: [u8], mut r: Reader, n: u64) -> str fails { WireError } {
+    need(buf, r, n + 1)?
+    if buf[r.pos + n] != 0 { fail WireError.Malformed("string missing NUL") }
+    let s = try { std.bytes.to_str(buf[r.pos..r.pos + n])? } catch {
+        std.Malformed => fail WireError.Malformed("string is not UTF-8"),
+    }
+    if s.contains("\u{0}") { fail WireError.Malformed("NUL inside string") }
+    r.pos += n + 1
+    s
+}
+
+priv fn get_string(buf: [u8], mut r: Reader) -> str fails { WireError } {
+    let n = get_u32(buf, mut r)?.to_u64()
+    get_text(buf, mut r, n)?
+}
+
+priv fn get_sig(buf: [u8], mut r: Reader) -> str fails { WireError } {
+    let n = get_u8(buf, mut r)?.to_u64()
+    get_text(buf, mut r, n)?
+}
+
+/// Reads one value of the single complete type `sig` from `buf` at `r`.
+pub fn get_value(buf: [u8], mut r: Reader, sig: str) -> Value fails { WireError } {
+    let end = type_end(sig, 0, 0)?
+    if end != sig.len() { fail WireError.BadSignature(sig.clone()) }
+    get_at(buf, mut r, sig, 0)?
+}
+
+/// Reads every value of `sig` (zero or more complete types) in order.
+pub fn get_values(buf: [u8], mut r: Reader, sig: str) -> Vec<Value> fails { WireError } {
+    let out: Vec<Value> = []
+    for t in split_signature(sig)? { out.push(get_at(buf, mut r, t, 0)?) }
+    out
+}
+
+priv fn get_at(buf: [u8], mut r: Reader, sig: str, depth: u64) -> Value fails { WireError } {
+    if depth > MAX_DEPTH { fail WireError.TooDeep }
+    let c = sig.byte(0)
+    match c {
+        'y' => .Byte(get_u8(buf, mut r)?),
+        'b' => {
+            let x = get_u32(buf, mut r)?
+            if x > 1 { fail WireError.Malformed("bool is not 0 or 1") }
+            .Bool(x == 1)
+        },
+        'n' => .I16(get_u16(buf, mut r)?.to_i16()),
+        'q' => .U16(get_u16(buf, mut r)?),
+        'i' => .I32(get_u32(buf, mut r)?.to_i32()),
+        'u' => .U32(get_u32(buf, mut r)?),
+        'h' => .Fd(get_u32(buf, mut r)?),
+        'x' => .I64(get_u64(buf, mut r)?.to_i64()),
+        't' => .U64(get_u64(buf, mut r)?),
+        'd' => .Double(std.f64.from_bits(get_u64(buf, mut r)?)),
+        's' => .Str(get_string(buf, mut r)?),
+        'o' => .Path(get_string(buf, mut r)?),
+        'g' => .Sig(get_sig(buf, mut r)?),
+        'v' => {
+            let inner_sig = get_sig(buf, mut r)?
+            let end = type_end(inner_sig, 0, depth + 1)?
+            if end != inner_sig.len() { fail WireError.BadSignature(inner_sig) }
+            variant(get_at(buf, mut r, inner_sig, depth + 1)?)
+        },
+        '(' => {
+            skip_pad(buf, mut r, 8)?
+            let fields: Vec<Value> = []
+            let i: u64 = 1
+            while sig.byte(i) != ')' {
+                let e = type_end(sig, i, depth + 1)?
+                let sub: str = sig[i..e].clone()
+                fields.push(get_at(buf, mut r, sub, depth + 1)?)
+                i = e
+            }
+            .Struct(fields)
+        },
+        'a' => {
+            let n = get_u32(buf, mut r)?.to_u64()
+            if n > MAX_ARRAY { fail WireError.TooLarge }
+            if sig.byte(1) == '{' {
+                skip_pad(buf, mut r, 8)?
+                need(buf, r, n)?
+                let stop = r.pos + n
+                let k_sig: str = sig[2..3].clone()
+                let v_sig: str = sig[3..sig.len() - 1].clone()
+                let entries: Vec<DictEntry> = []
+                while r.pos < stop {
+                    skip_pad(buf, mut r, 8)?
+                    let key = get_at(buf, mut r, k_sig, depth + 1)?
+                    let value = get_at(buf, mut r, v_sig, depth + 1)?
+                    entries.push(DictEntry { key, value })
+                }
+                if r.pos != stop { fail WireError.Malformed("dict overran its length") }
+                .Dict(Dict { key: k_sig, value: v_sig, entries })
+            } else {
+                let elem: str = sig[1..sig.len()].clone()
+                skip_pad(buf, mut r, align_of(elem.byte(0)))?
+                need(buf, r, n)?
+                let stop = r.pos + n
+                let items: Vec<Value> = []
+                while r.pos < stop { items.push(get_at(buf, mut r, elem, depth + 1)?) }
+                if r.pos != stop { fail WireError.Malformed("array overran its length") }
+                .Array(Array { elem, items })
+            }
+        },
+        _ => fail WireError.BadSignature(sig.clone()),
+    }
+}

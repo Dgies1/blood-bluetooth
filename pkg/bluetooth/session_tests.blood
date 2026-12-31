@@ -1,0 +1,104 @@
+namespace bluetooth
+
+priv fn signal(path: str, iface: str, member: str, move body: Vec<dbus.Value>) -> dbus.Message {
+    dbus.Message { kind: .Signal, path: path.clone(), interface: iface.clone(), member: member.clone(), sender: ":1.5", body }
+}
+
+priv fn device_props() -> dbus.Value {
+    let mfg = dbus.Value.Dict(dbus.Dict {
+        key: "q",
+        value: "v",
+        entries: [dbus.DictEntry { key: .U16(0x004c), value: dbus.variant(dbus.byte_array([2, 21])) }],
+    })
+    dbus.sv_dict([
+        dbus.sv("Address", .Str("12:34:56:78:9A:BC")),
+        dbus.sv("AddressType", .Str("random")),
+        dbus.sv("Name", .Str("Thermo")),
+        dbus.sv("Alias", .Str("Thermo")),
+        dbus.sv("RSSI", .I16(-61)),
+        dbus.sv("Connected", .Bool(false)),
+        dbus.sv("UUIDs", dbus.str_array(["0000180d-0000-1000-8000-00805f9b34fb"])),
+        dbus.sv("ManufacturerData", mfg),
+    ])
+}
+
+test "InterfacesAdded with Device1 is DeviceFound" {
+    let ifaces = dbus.Value.Dict(dbus.Dict {
+        key: "s",
+        value: "a{sv}",
+        entries: [dbus.DictEntry { key: .Str("org.bluez.Device1"), value: device_props() }],
+    })
+    let p = "/org/bluez/hci0/dev_12_34_56_78_9A_BC"
+    let m = signal("/", "org.freedesktop.DBus.ObjectManager", "InterfacesAdded", [.Path(p.clone()), ifaces])
+    let .Some(Event.DeviceFound(d)) = event_of(m) else { assert false; return }
+    assert d.path == p
+    assert d.address == "12:34:56:78:9A:BC"
+    assert d.address_type == "random"
+    assert d.name == .Some("Thermo")
+    assert d.rssi == .Some(-61)
+    assert d.uuids == [uuid16(0x180d)]
+    assert d.manufacturer_data == [ManufacturerData { company: 0x004c, data: [2, 21] }]
+}
+
+test "characteristic PropertiesChanged with Value is a Notification" {
+    let c = "/org/bluez/hci0/dev_12_34_56_78_9A_BC/service0010/char0011"
+    let m = signal(c, "org.freedesktop.DBus.Properties", "PropertiesChanged", [
+        .Str("org.bluez.GattCharacteristic1"),
+        dbus.sv_dict([dbus.sv("Value", dbus.byte_array([0x06, 0x48]))]),
+        .Array(dbus.Array { elem: "s", items: [] }),
+    ])
+    assert event_of(m) == .Some(.Notification { characteristic: c, value: [0x06, 0x48] })
+}
+
+test "device Connected changes become Connected and Disconnected" {
+    let p = "/org/bluez/hci0/dev_12_34_56_78_9A_BC"
+    let on = signal(p, "org.freedesktop.DBus.Properties", "PropertiesChanged", [
+        .Str("org.bluez.Device1"), dbus.sv_dict([dbus.sv("Connected", .Bool(true))]), dbus.str_array([]),
+    ])
+    let off = signal(p, "org.freedesktop.DBus.Properties", "PropertiesChanged", [
+        .Str("org.bluez.Device1"), dbus.sv_dict([dbus.sv("Connected", .Bool(false))]), dbus.str_array([]),
+    ])
+    let rssi = signal(p, "org.freedesktop.DBus.Properties", "PropertiesChanged", [
+        .Str("org.bluez.Device1"), dbus.sv_dict([dbus.sv("RSSI", .I16(-40))]), dbus.str_array([]),
+    ])
+    assert event_of(on) == .Some(.Connected(p.clone()))
+    assert event_of(off) == .Some(.Disconnected(p.clone()))
+    assert event_of(rssi) == .Some(.DeviceChanged { path: p.clone(), rssi: .Some(-40) })
+}
+
+test "InterfacesRemoved with Device1 is DeviceRemoved; other signals are ignored" {
+    let p = "/org/bluez/hci0/dev_12_34_56_78_9A_BC"
+    let gone = signal("/", "org.freedesktop.DBus.ObjectManager", "InterfacesRemoved", [.Path(p.clone()), dbus.str_array(["org.bluez.Device1"])])
+    assert event_of(gone) == .Some(.DeviceRemoved(p.clone()))
+    let other = signal(p, "org.bluez.Other1", "Ping", [])
+    assert event_of(other) == .None
+}
+
+test "scan filter marshals for SetDiscoveryFilter" {
+    let f = ScanFilter { uuids: ["180d"], min_rssi: .Some(-80) }
+    let v = f.to_value()?
+    assert v.signature() == "a{sv}"
+    assert v.lookup("Transport") == .Some(.Str("le"))
+    assert (v.lookup("UUIDs") ?? .Byte(0)).as_strs() == .Some([uuid16(0x180d)])
+    assert v.lookup("RSSI") == .Some(.I16(-80))
+    assert (try ScanFilter { uuids: ["nope"] }.to_value()).is_err()
+}
+
+/// Live: needs BlueZ and a powered adapter. Skips when there is no system bus or adapter.
+test "live scan lists adapters and nearby devices" {
+    provide { std.os.Libc, std.sys.SystemEnv } {
+        let s = try { Session.open()? } catch {
+            Error.NoAdapter => return,
+            Error.Bus(_) => return,
+            Error.Unsupported => return,
+            e => fail e,
+        }
+        defer s.close()
+        let info = s.adapter_info()?
+        assert info.path == s.adapter
+        let _ = Address.parse(info.address)?
+        if !info.powered { return }
+        let found = s.scan(ScanFilter { transport: "auto" }, 4000)?
+        for d in found { assert d.path.starts_with(s.adapter) }
+    }
+}

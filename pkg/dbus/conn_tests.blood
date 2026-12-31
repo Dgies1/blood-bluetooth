@@ -1,0 +1,35 @@
+namespace dbus
+
+test "socket_path reads unix:path and unescapes" {
+    assert socket_path("unix:path=/run/dbus/system_bus_socket")? == "/run/dbus/system_bus_socket"
+    assert socket_path("tcp:host=x;unix:guid=1,path=/tmp/a%20b")? == "/tmp/a b"
+    assert (try socket_path("tcp:host=localhost,port=1")).is_err()
+    assert (try socket_path("unix:path=/x%2")).is_err()
+}
+
+test "hex_of encodes each byte" {
+    assert hex_of("1000") == "31303030"
+}
+
+/// Live: needs a system bus at the default socket. Skips quietly when there is none.
+test "system bus says Hello and lists names" {
+    provide { std.os.Libc } {
+        let c = try { Conn.open("/run/dbus/system_bus_socket")? } catch {
+            Error.Io(_) => return,
+            e => fail e,
+        }
+        defer c.close()
+        assert c.name.starts_with(":")
+        let body = c.invoke(bus_method("ListNames"), [], 5000)?
+        let names = body.get_cloned(0) ?? .Byte(0)
+        let found = false
+        if names is .Array(a) {
+            for n in a.items { if n.as_str() == .Some(BUS_NAME) { found = true } }
+        }
+        let missing = try { c.invoke(bus_method("NoSuchMethod"), [], 5000)? }
+        let ver = c.get_property(Property { destination: BUS_NAME, path: "/org/freedesktop/DBus", interface: BUS_NAME, name: "Features" })?
+        assert ver.as_strs().is_some()
+        assert found
+        assert missing is .Err(Error.Remote { .. })
+    }
+}

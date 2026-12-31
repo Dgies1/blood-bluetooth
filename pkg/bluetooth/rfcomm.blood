@@ -1,0 +1,102 @@
+/// Classic Bluetooth RFCOMM: serial-port-style byte streams (SPP) over `AF_BLUETOOTH` sockets.
+/// BlueZ owns pairing and the link; this opens the socket to a known channel.
+namespace bluetooth
+
+priv const AF_BLUETOOTH: i32 = 31
+priv const BTPROTO_RFCOMM: i32 = 3
+priv const SOCK_STREAM: i32 = 1
+priv const SOCK_CLOEXEC: i32 = 0x80000
+priv const SOCKADDR_RC_LEN: u32 = 10
+
+/// Linux `struct sockaddr_rc`: family, the address in little-endian byte order, and channel.
+@repr(C)
+@derive(Copy)
+pub struct SockaddrRc {
+    family: u16,
+    bdaddr: [u8; 6],
+    channel: u8,
+}
+
+/// The two socket calls RFCOMM needs beyond `std.os.Libc`: opening an `AF_BLUETOOTH` socket and
+/// connecting it to a `sockaddr_rc`. Provide it in `main` (or a test) to use [[Rfcomm]].
+pub shareable extern service RfcommSys {
+    fn socket(domain: i32, ty: i32, protocol: i32) -> i32 fails { std.os.Errno } = "socket";
+    fn connect(fd: i32, addr: SockaddrRc, len: u32) -> i32 fails { std.os.Errno } = "connect";
+}
+
+/// The `sockaddr_rc` for `address` on `channel` (`bdaddr` is stored last octet first).
+pub fn SockaddrRc.of(address: Address, channel: u8) -> SockaddrRc {
+    let rc = SockaddrRc { family: AF_BLUETOOTH.to_u16(), bdaddr: [0; 6], channel }
+    for i in 0..6 { rc.bdaddr[i] = address.octets[5 - i] }
+    rc
+}
+
+/// An open RFCOMM stream. Close it with [[Rfcomm.close]].
+pub linear struct Rfcomm {
+    priv fd: std.os.Fd,
+}
+
+/// Connects to RFCOMM `channel` (1 to 30) on the device at `address`. Serial modules
+/// (HC-05 and the like) usually listen on channel 1. The device must be paired first when it
+/// asks for it; use [[Session.pair]].
+pub fn Rfcomm.connect(address: Address, channel: u8) -> Rfcomm needs { RfcommSys, std.os.Libc } fails { Error } {
+    if !(std.os.target() is .Linux) { fail Error.Unsupported }
+    if channel < 1 || channel > 30 { fail Error.NotFound("RFCOMM channel ${channel}") }
+    let raw = try { RfcommSys.socket(AF_BLUETOOTH, SOCK_STREAM | SOCK_CLOEXEC, BTPROTO_RFCOMM)? } catch {
+        std.os.Errno { code } => fail Error.Io(code),
+    }
+    let fd = std.os.from_raw(raw)
+    let addr = SockaddrRc.of(address, channel)
+    let res = loop {
+        let r = try { let _ = RfcommSys.connect(raw, addr, SOCKADDR_RC_LEN)? }
+        if r is .Err(std.os.Errno { code }) { if code == std.os.EINTR { continue } }
+        break r
+    }
+    if res is .Err(std.os.Errno { code }) {
+        std.os.close_quiet(move fd)
+        fail Error.Io(code)
+    }
+    Rfcomm { fd }
+}
+
+/// Writes all of `bytes`.
+pub fn Rfcomm.write(s: Rfcomm, bytes: [u8]) needs { std.os.Libc } fails { Error } {
+    try { std.os.write_all(s.fd, bytes)? } catch {
+        std.os.Errno { code } => fail Error.Io(code),
+    }
+}
+
+/// Reads what has arrived onto the end of `into`, waiting up to `timeout_ms` for something.
+/// Returns how many bytes came: `0` means the timeout passed. Fails `Error.Io(ECONNRESET)`
+/// once the peer has closed.
+pub fn Rfcomm.read(s: Rfcomm, mut into: Vec<u8>, timeout_ms: u64) -> u64 needs { std.os.Libc } fails { Error } {
+    let raw = std.os.Fd.borrow(s.fd).raw_fd()
+    let fds: std.os.PollBatch = std.os.poll_batch(raw, std.os.POLLIN)
+    let left: i32 = std.num.min(timeout_ms, 2_147_483_647).to_i32()
+    let rc: i32 = try { std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), left)? } catch {
+        std.os.Errno { code } => if code == std.os.EINTR { 0 } else { fail Error.Io(code) },
+    }
+    if rc == 0 { return 0 }
+    let chunk: Vec<u8> = Vec.filled(4096, 0)
+    let n = try { std.os.read(s.fd, mut chunk)? } catch {
+        std.os.Errno { code } => fail Error.Io(code),
+    }
+    if n == 0 { fail Error.Io(std.os.ECONNRESET) }
+    for i in 0..n { into.push(chunk[i]) }
+    n
+}
+
+/// Closes the stream.
+pub fn Rfcomm.close(move s: Rfcomm) needs { std.os.Libc } {
+    let Rfcomm { fd } = move s
+    std.os.close_quiet(move fd)
+}
+
+test "sockaddr_rc reverses the address and is 10 bytes" {
+    let a = Address.parse("00:11:22:33:44:55")?
+    let rc = SockaddrRc.of(a, 1)
+    assert rc.bdaddr == [0x55, 0x44, 0x33, 0x22, 0x11, 0x00]
+    assert rc.family == 31
+    assert rc.channel == 1
+    assert std.mem.size_of<SockaddrRc>() == 10
+}

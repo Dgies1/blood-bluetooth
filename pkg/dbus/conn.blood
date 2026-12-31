@@ -1,0 +1,359 @@
+/// A blocking D-Bus connection over a Unix-domain socket: SASL `EXTERNAL`, `Hello`, method
+/// calls matched to replies by serial, and a queue of signals that arrived meanwhile.
+namespace dbus
+
+priv const READ_CHUNK: u64 = 65_536
+priv const SYSTEM_SOCKET: str = "/run/dbus/system_bus_socket"
+/// The bus driver's well-known name, path and interface.
+pub const BUS_NAME: str = "org.freedesktop.DBus"
+priv const BUS_PATH: str = "/org/freedesktop/DBus"
+
+/// Why a D-Bus operation failed.
+@derive(Eq, Show)
+pub enum Error {
+    /// A socket call failed with this `errno`.
+    Io(i32),
+    /// The bus refused to authenticate us, or spoke something other than SASL.
+    Auth(str),
+    /// Bytes from the bus, or values we sent, broke the wire format.
+    Wire(WireError),
+    /// The peer answered with a D-Bus error, such as `org.bluez.Error.Failed`.
+    Remote { name: str, message: str },
+    /// No answer came in time.
+    Timeout,
+    /// The bus closed the connection.
+    Closed,
+    /// The bus address names a transport this client does not speak.
+    Address(str),
+}
+
+/// An open, authenticated connection to a message bus.
+pub linear struct Conn {
+    priv fd: std.os.Fd,
+    priv rx: std.bytes.Bytes,
+    priv serial: u32,
+    priv queue: Vec<Message>,
+    /// The unique name the bus gave us, such as `:1.42`.
+    pub name: str,
+}
+
+// ---- addresses ---------------------------------------------------------------------------
+
+/// The Unix socket path in D-Bus address `addr` (`unix:path=...`, `%XX` escapes allowed). The
+/// first `unix:path` entry of a `;`-separated list wins.
+pub fn socket_path(addr: str) -> str fails { Error } {
+    for entry in addr.split(";") {
+        let e: str = entry.clone()
+        if !e.starts_with("unix:") { continue }
+        let params: str = e[5..e.len()].clone()
+        for kv in params.split(",") {
+            let k: str = kv.clone()
+            if k.starts_with("path=") {
+                let raw: str = k[5..k.len()].clone()
+                return unescape(raw)?
+            }
+        }
+    }
+    fail Error.Address(addr.clone())
+}
+
+priv fn hex_digit(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    if c >= 'a' && c <= 'f' { return .Some(c - 'a' + 10) }
+    if c >= 'A' && c <= 'F' { return .Some(c - 'A' + 10) }
+    .None
+}
+
+priv fn unescape(s: str) -> str fails { Error } {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '%' {
+            if i + 2 >= s.len() { fail Error.Address(s.clone()) }
+            let .Some(hi) = hex_digit(s.byte(i + 1)) else { fail Error.Address(s.clone()) }
+            let .Some(lo) = hex_digit(s.byte(i + 2)) else { fail Error.Address(s.clone()) }
+            out.push_byte(hi * 16 + lo)
+            i += 3
+        } else {
+            out.push_byte(c)
+            i += 1
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+// ---- opening -----------------------------------------------------------------------------
+
+/// Connects to the system bus (`$DBUS_SYSTEM_BUS_ADDRESS`, else `/run/dbus/system_bus_socket`).
+pub fn Conn.system() -> Conn needs { std.os.Libc, std.sys.Env } fails { Error } {
+    let path = match std.sys.Env.var("DBUS_SYSTEM_BUS_ADDRESS") {
+        .Some(addr) => socket_path(addr)?,
+        .None => SYSTEM_SOCKET,
+    }
+    Conn.open(path)?
+}
+
+/// Connects to the session bus (`$DBUS_SESSION_BUS_ADDRESS`, else `$XDG_RUNTIME_DIR/bus`).
+pub fn Conn.session() -> Conn needs { std.os.Libc, std.sys.Env } fails { Error } {
+    let path = match std.sys.Env.var("DBUS_SESSION_BUS_ADDRESS") {
+        .Some(addr) => socket_path(addr)?,
+        .None => {
+            let .Some(dir) = std.sys.Env.var("XDG_RUNTIME_DIR") else { fail Error.Address("no session bus") }
+            std.path.join(dir, "bus")
+        },
+    }
+    Conn.open(path)?
+}
+
+/// Connects to the bus listening on Unix socket `path`, authenticates, and says `Hello`.
+pub fn Conn.open(path: str) -> Conn needs { std.os.Libc } fails { Error } {
+    let fd = try { std.os.unix_connect(path)? } catch {
+        std.os.Errno { code } => fail Error.Io(code),
+    }
+    let c = Conn { fd, rx: std.bytes.Bytes.new(), serial: 0, queue: [], name: "" }
+    let setup: Option<Error> = try {
+        authenticate(mut c)?
+        let reply = c.call(Message.call(bus_method("Hello"), []), 5000)?
+        c.name = reply.first_str() ?? ""
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    if setup is .Some(e) {
+        c.close()
+        fail e
+    }
+    c
+}
+
+/// Closes the connection.
+pub fn Conn.close(move c: Conn) needs { std.os.Libc } {
+    let Conn { fd, rx: _, serial: _, queue: _, name: _ } = move c
+    std.os.close_quiet(move fd)
+}
+
+// ---- authentication ----------------------------------------------------------------------
+
+priv fn write_bytes(c: Conn, bytes: [u8]) needs { std.os.Libc } fails { Error } {
+    try { std.os.write_all(c.fd, bytes)? } catch {
+        std.os.Errno { code } => fail Error.Io(code),
+    }
+}
+
+priv fn read_line(mut c: Conn) -> str needs { std.os.Libc } fails { Error } {
+    loop {
+        let bs = c.rx.view_of()
+        let n = bs.len()
+        if n >= 2 {
+            for i in 0..n - 1 {
+                if bs[i] == '\r' && bs[i + 1] == '\n' {
+                    let line = try { std.bytes.to_str(bs[0..i])? } catch {
+                        std.Malformed => fail Error.Auth("non-UTF-8 reply"),
+                    }
+                    drop_front(mut c, i + 2)
+                    return line
+                }
+            }
+        }
+        if n > 16_384 { fail Error.Auth("reply line too long") }
+        fill(mut c, 5000)?
+    }
+}
+
+priv fn hex_of(s: str) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push(digits[(b >> 4).to_u64()..(b >> 4).to_u64() + 1])
+        out.push(digits[(b & 15).to_u64()..(b & 15).to_u64() + 1])
+    }
+    out
+}
+
+/// The real uid on Linux, from `/proc/self/status`.
+priv fn proc_uid() -> Option<str> needs { std.os.Libc } {
+    let b = std.bytes.Bytes.new()
+    let ok: bool = try { std.os.read_file("/proc/self/status", mut b)?; true } catch { std.os.Errno { .. } => false }
+    if !ok { return .None }
+    let text = b.to_str() ?? ""
+    for line in text.lines() {
+        if line.starts_with("Uid:") {
+            let fields = line[4..line.len()].trim().split("\t")
+            if fields.get_view(0) is .Some(uid) { return .Some(uid.to_owned()) }
+        }
+    }
+    .None
+}
+
+priv fn authenticate(mut c: Conn) needs { std.os.Libc } fails { Error } {
+    write_bytes(c, [0])?
+    write_bytes(c, "AUTH EXTERNAL\r\n")?
+    let line = read_line(mut c)?
+    if line.starts_with("DATA") {
+        write_bytes(c, "DATA\r\n")?
+        let ok = read_line(mut c)?
+        if ok.starts_with("OK ") {
+            write_bytes(c, "BEGIN\r\n")?
+            return
+        }
+        write_bytes(c, "CANCEL\r\n")?
+        let _ = read_line(mut c)?
+    } else if line.starts_with("OK ") {
+        write_bytes(c, "BEGIN\r\n")?
+        return
+    }
+    // Fall back to naming our uid explicitly.
+    let .Some(uid) = proc_uid() else { fail Error.Auth(line) }
+    write_bytes(c, "AUTH EXTERNAL ${hex_of(uid)}\r\n")?
+    let reply = read_line(mut c)?
+    if !reply.starts_with("OK ") { fail Error.Auth(reply) }
+    write_bytes(c, "BEGIN\r\n")?
+}
+
+// ---- reading -----------------------------------------------------------------------------
+
+priv fn drop_front(mut c: Conn, n: u64) {
+    let bs = c.rx.view_of()
+    let rest = std.bytes.Bytes.with_capacity(bs.len() - n)
+    rest.push_bytes(bs[n..bs.len()])
+    c.rx = rest
+}
+
+/// Waits up to `timeout_ms` for the socket to be readable.
+priv fn wait_readable(c: Conn, timeout_ms: u64) -> bool needs { std.os.Libc } fails { Error } {
+    let raw = std.os.Fd.borrow(c.fd).raw_fd()
+    let fds: std.os.PollBatch = std.os.poll_batch(raw, std.os.POLLIN)
+    let deadline: u64 = std.perf.now_ns() + timeout_ms * 1_000_000
+    loop {
+        fds.items[0].revents = 0
+        let now = std.perf.now_ns()
+        let left_ms: i32 = if now >= deadline { 0 } else { std.num.min((deadline - now - 1) / 1_000_000 + 1, 2_147_483_647).to_i32() }
+        let rc: i32 = try { std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), left_ms)? } catch {
+            std.os.Errno { code } => if code == std.os.EINTR { -1 } else { fail Error.Io(code) },
+        }
+        if rc > 0 { return true }
+        if rc == 0 && std.perf.now_ns() >= deadline { return false }
+    }
+}
+
+/// Reads whatever the socket holds into the buffer, waiting up to `timeout_ms`.
+priv fn fill(mut c: Conn, timeout_ms: u64) needs { std.os.Libc } fails { Error } {
+    if !wait_readable(c, timeout_ms)? { fail Error.Timeout }
+    let chunk: Vec<u8> = Vec.filled(READ_CHUNK, 0)
+    let n = try { std.os.read(c.fd, mut chunk)? } catch {
+        std.os.Errno { code } => fail Error.Io(code),
+    }
+    if n == 0 { fail Error.Closed }
+    c.rx.push_bytes(chunk.view_of()[0..n])
+}
+
+/// The next whole message from the socket, or `None` when none arrives within `timeout_ms`.
+priv fn read_message(mut c: Conn, timeout_ms: u64) -> Option<Message> needs { std.os.Libc } fails { Error } {
+    let deadline = std.perf.now_ns() + timeout_ms * 1_000_000
+    loop {
+        let framed = try { frame_len(c.rx.view_of())? } catch { e => fail Error.Wire(e) }
+        if framed is .Some(total) {
+            if c.rx.len() >= total {
+                let m = try { decode(c.rx.view_of()[0..total])? } catch { e => fail Error.Wire(e) }
+                drop_front(mut c, total)
+                return .Some(m)
+            }
+        }
+        let now = std.perf.now_ns()
+        if now >= deadline { return .None }
+        let got = try { fill(mut c, (deadline - now) / 1_000_000 + 1)?; true } catch {
+            Error.Timeout => false,
+            e => fail e,
+        }
+        if !got { return .None }
+    }
+}
+
+// ---- sending and calling -----------------------------------------------------------------
+
+/// Sends `m` with the next serial, which it returns.
+pub fn Conn.send(mut c: Conn, move m: Message) -> u32 needs { std.os.Libc } fails { Error } {
+    c.serial = if c.serial == std.u32.MAX { 1 } else { c.serial + 1 }
+    m.serial = c.serial
+    let bytes = try { m.encode()? } catch { e => fail Error.Wire(e) }
+    write_bytes(c, bytes)?
+    m.serial
+}
+
+/// Calls `m` and waits up to `timeout_ms` for its reply. Messages that arrive meanwhile are kept
+/// for [[Conn.next]]. A D-Bus error reply fails `Error.Remote`.
+pub fn Conn.call(mut c: Conn, move m: Message, timeout_ms: u64) -> Message needs { std.os.Libc } fails { Error } {
+    let serial = c.send(move m)?
+    let deadline = std.perf.now_ns() + timeout_ms * 1_000_000
+    loop {
+        let now = std.perf.now_ns()
+        if now >= deadline { fail Error.Timeout }
+        let .Some(got) = read_message(mut c, (deadline - now) / 1_000_000 + 1)? else { fail Error.Timeout }
+        if (got.kind is .Return | .Error) && got.reply_serial == serial {
+            if got.kind is .Error {
+                fail Error.Remote { name: got.error_name.clone(), message: got.first_str() ?? "" }
+            }
+            return got
+        }
+        c.queue.push(got)
+    }
+}
+
+/// The next queued or incoming signal or call, or `None` after `timeout_ms` with none.
+/// Replies to calls we are no longer waiting for are dropped.
+pub fn Conn.next(mut c: Conn, timeout_ms: u64) -> Option<Message> needs { std.os.Libc } fails { Error } {
+    if !c.queue.is_empty() {
+        let m = try { c.queue.remove(0)? } catch { std.NotFound { .. } => return .None }
+        return .Some(m)
+    }
+    let deadline = std.perf.now_ns() + timeout_ms * 1_000_000
+    loop {
+        let now = std.perf.now_ns()
+        let left = if now >= deadline { 0 } else { (deadline - now) / 1_000_000 }
+        let .Some(got) = read_message(mut c, left)? else { return .None }
+        if got.kind is .Signal | .Call { return .Some(got) }
+    }
+}
+
+/// Asks the bus to route signals matching `rule` to us, such as
+/// `"type='signal',sender='org.bluez',interface='org.freedesktop.DBus.Properties'"`.
+pub fn Conn.add_match(mut c: Conn, rule: str) needs { std.os.Libc } fails { Error } {
+    let _ = c.call(Message.call(bus_method("AddMatch"), [.Str(rule.clone())]), 5000)?
+}
+
+/// Stops routing signals that match `rule`.
+pub fn Conn.remove_match(mut c: Conn, rule: str) needs { std.os.Libc } fails { Error } {
+    let _ = c.call(Message.call(bus_method("RemoveMatch"), [.Str(rule.clone())]), 5000)?
+}
+
+/// A method of the bus driver itself (`org.freedesktop.DBus`).
+pub fn bus_method(member: str) -> Method {
+    Method { destination: BUS_NAME, path: BUS_PATH, interface: BUS_NAME, member: member.clone() }
+}
+
+/// Calls method `to` with `args` and returns the reply body.
+pub fn Conn.invoke(mut c: Conn, to: Method, move args: Vec<Value>, timeout_ms: u64) -> Vec<Value> needs { std.os.Libc } fails { Error } {
+    let reply = c.call(Message.call(to, move args), timeout_ms)?
+    reply.body
+}
+
+priv fn properties_method(p: Property, member: str) -> Method {
+    Method { destination: p.destination.clone(), path: p.path.clone(), interface: "org.freedesktop.DBus.Properties", member: member.clone() }
+}
+
+/// `org.freedesktop.DBus.Properties.Get`: the value of property `p`, unwrapped from its variant.
+pub fn Conn.get_property(mut c: Conn, p: Property) -> Value needs { std.os.Libc } fails { Error } {
+    let body = c.invoke(properties_method(p, "Get"), [.Str(p.interface.clone()), .Str(p.name.clone())], 5000)?
+    let .Some(v) = body.get_view(0) else { fail Error.Wire(WireError.Truncated) }
+    match v {
+        .Variant(inner) => inner.view().to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+/// `org.freedesktop.DBus.Properties.Set`: sets property `p` to `value`.
+pub fn Conn.set_property(mut c: Conn, p: Property, move value: Value) needs { std.os.Libc } fails { Error } {
+    let _ = c.invoke(properties_method(p, "Set"), [.Str(p.interface.clone()), .Str(p.name.clone()), variant(move value)], 5000)?
+}

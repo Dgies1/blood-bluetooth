@@ -1,0 +1,10 @@
+/// `dbus`: a pure-Blood D-Bus client (`namespace dbus`). `wire` marshals and unmarshals the D-Bus
+/// binary protocol (little-endian, every basic and container type), and `Conn` speaks SASL
+/// `EXTERNAL`, `Hello`, method calls, and signal matching over a Unix-domain socket through
+/// `std.os.Libc`. Linux and macOS only; other targets fail `ENOSYS`.
+Package {
+    name: "dbus"
+    src: "."
+    caps: [.Env]
+    ffi: Ffi {}
+}

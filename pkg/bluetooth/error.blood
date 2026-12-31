@@ -1,0 +1,33 @@
+/// What can go wrong talking to Bluetooth.
+namespace bluetooth
+
+/// Why a Bluetooth operation failed.
+@derive(Eq, Show)
+pub enum Error {
+    /// The D-Bus connection to BlueZ failed, or BlueZ answered with an error
+    /// (`dbus.Error.Remote` carries names such as `org.bluez.Error.NotReady`).
+    Bus(dbus.Error),
+    /// No Bluetooth adapter is present (or none with the name asked for).
+    NoAdapter,
+    /// No device, service or characteristic matched.
+    NotFound(str),
+    /// The operation did not finish in time.
+    Timeout,
+    /// Text that is not a Bluetooth address (`AA:BB:CC:DD:EE:FF`).
+    BadAddress(str),
+    /// Text that is not a Bluetooth UUID.
+    BadUuid(str),
+    /// A socket call failed with this `errno`.
+    Io(i32),
+    /// This operating system has no backend yet.
+    Unsupported,
+}
+
+/// The D-Bus error name when `e` is an error reply from BlueZ, such as
+/// `"org.bluez.Error.InProgress"`.
+pub fn Error.remote_name(e: Error) -> Option<str> {
+    match e {
+        .Bus(.Remote { name, .. }) => .Some(name.clone()),
+        _ => .None,
+    }
+}

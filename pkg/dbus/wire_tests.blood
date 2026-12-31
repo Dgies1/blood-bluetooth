@@ -1,0 +1,148 @@
+namespace dbus
+
+priv fn enc(v: Value) -> Vec<u8> fails { WireError } {
+    let b = std.bytes.Bytes.new()
+    put_value(mut b, v)?
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn round(v: Value) -> Value fails { WireError } {
+    let bytes = enc(v)?
+    let r = Reader { pos: 0 }
+    let back = get_value(bytes, mut r, v.signature())?
+    assert r.pos == bytes.len()
+    back
+}
+
+test "string layout is length, bytes, NUL" {
+    assert enc(.Str("hi"))? == [2, 0, 0, 0, 'h', 'i', 0]
+}
+
+test "struct pads to 8 and u64 aligns after a byte" {
+    assert enc(.Struct([.Byte(7), .U64(1)]))? == [7, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]
+}
+
+test "array length excludes padding before 8-aligned elements" {
+    // u32 length 8, then 4 pad bytes to reach offset 8, then one u64.
+    let a = Value.Array(Array { elem: "t", items: [.U64(5)] })
+    assert enc(a)? == [8, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0]
+}
+
+test "variant carries its signature" {
+    assert enc(variant(.U16(0x0102)))? == [1, 'q', 0, 0, 2, 1]
+}
+
+test "basic values round trip, negatives included" {
+    assert round(.I16(-2))? == .I16(-2)
+    assert round(.I32(-70000))? == .I32(-70000)
+    assert round(.I64(-5))? == .I64(-5)
+    assert round(.Double(-1.5))? == .Double(-1.5)
+    assert round(.Bool(true))? == .Bool(true)
+    assert round(.Path("/org/bluez/hci0"))? == .Path("/org/bluez/hci0")
+    assert round(.Sig("a{sv}"))? == .Sig("a{sv}")
+}
+
+test "a{sa{sv}} round trips" {
+    let inner = Value.Dict(Dict {
+        key: "s",
+        value: "v",
+        entries: [
+            DictEntry { key: .Str("Name"), value: variant(.Str("Thermo")) },
+            DictEntry { key: .Str("RSSI"), value: variant(.I16(-60)) },
+            DictEntry { key: .Str("UUIDs"), value: variant(str_array(["180d", "180f"])) },
+        ],
+    })
+    let outer = Value.Dict(Dict {
+        key: "s",
+        value: "a{sv}",
+        entries: [DictEntry { key: .Str("org.bluez.Device1"), value: inner }],
+    })
+    assert outer.signature() == "a{sa{sv}}"
+    let back = round(outer)?
+    assert back == outer
+}
+
+test "empty array keeps its element signature" {
+    let a = Value.Array(Array { elem: "(oa{sv})", items: [] })
+    assert round(a)? == a
+}
+
+test "element that does not match the array signature is refused" {
+    let a = Value.Array(Array { elem: "s", items: [.U32(1)] })
+    let r = try enc(a)
+    assert r.is_err()
+}
+
+test "split_signature walks complete types" {
+    assert split_signature("sa{sv}(ii)ay")? == ["s", "a{sv}", "(ii)", "ay"]
+    assert (try split_signature("a{vs}")).is_err()
+    assert (try split_signature("(")).is_err()
+    assert (try split_signature("()")).is_err()
+    assert (try split_signature("a")).is_err()
+}
+
+test "truncated input fails instead of trapping" {
+    let bytes = enc(.Str("hello"))?
+    let short = bytes.slice(0, 6)
+    let r = Reader { pos: 0 }
+    assert (try get_value(short, mut r, "s")).is_err()
+}
+
+test "nonzero padding and bad bools are refused" {
+    let r = Reader { pos: 0 }
+    assert (try get_value([7, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0], mut r, "(yt)")).is_err()
+    let r2 = Reader { pos: 0 }
+    assert (try get_value([2, 0, 0, 0], mut r2, "b")).is_err()
+}
+
+test "deep nesting is refused" {
+    let sig = ""
+    for _ in 0..70 { sig.push("a") }
+    sig.push("y")
+    assert (try split_signature(sig)).is_err()
+}
+
+test "message encodes, frames and decodes" {
+    let to = Method { destination: "org.bluez", path: "/org/bluez/hci0", interface: "org.bluez.Adapter1", member: "SetDiscoveryFilter" }
+    let m = Message.call(to, [
+        .Dict(Dict { key: "s", value: "v", entries: [DictEntry { key: .Str("Transport"), value: variant(.Str("le")) }] }),
+    ])
+    m.serial = 7
+    let bytes = m.encode()?
+    assert frame_len(bytes)? == .Some(bytes.len())
+    assert frame_len(bytes.slice(0, 15))? == .None
+    let back = decode(bytes)?
+    assert back.kind == Kind.Call
+    assert back.serial == 7
+    assert back.path == "/org/bluez/hci0"
+    assert back.interface == "org.bluez.Adapter1"
+    assert back.member == "SetDiscoveryFilter"
+    assert back.destination == "org.bluez"
+    assert back.signature() == "a{sv}"
+    assert back.body == m.body
+}
+
+test "Hello has the reference wire bytes" {
+    // Fixed header plus a 109-byte field array (path, interface, member, destination), padded to 128.
+    let m = Message.call(bus_method("Hello"), [])
+    m.serial = 1
+    let bytes = m.encode()?
+    assert bytes.len() == 128
+    assert bytes.slice(0, 16) == ['l', 1, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 109, 0, 0, 0]
+}
+
+test "big-endian messages decode" {
+    // A return, serial 9, reply_serial 3, body `u` = 0x01020304, laid out by hand.
+    let b: Vec<u8> = [
+        'B', 2, 0, 1, 0, 0, 0, 4, 0, 0, 0, 9, 0, 0, 0, 15,
+        5, 1, 'u', 0, 0, 0, 0, 3,
+        8, 1, 'g', 0, 1, 'u', 0, 0,
+        1, 2, 3, 4,
+    ]
+    assert frame_len(b)? == .Some(36)
+    let m = decode(b)?
+    assert m.kind == Kind.Return
+    assert m.serial == 9
+    assert m.reply_serial == 3
+    assert m.body == [.U32(0x01020304)]
+}

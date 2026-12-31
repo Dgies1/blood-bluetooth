@@ -1,0 +1,57 @@
+/// Bluetooth UUIDs: 16- and 32-bit short forms over the Bluetooth base UUID.
+namespace bluetooth
+
+priv const BASE_TAIL: str = "-0000-1000-8000-00805f9b34fb"
+
+priv fn lower_hex(mut out: str, x: u64, digits: u64) {
+    let hex = "0123456789abcdef"
+    let i = digits
+    while i > 0 {
+        i -= 1
+        let d = (x >> (i * 4)) & 15
+        out.push(hex[d..d + 1])
+    }
+}
+
+/// The full UUID of 16-bit assigned number `x`, such as `uuid16(0x180d)` for Heart Rate.
+pub fn uuid16(x: u16) -> str { uuid32(x.to_u32()) }
+
+/// The full UUID of 32-bit assigned number `x`.
+pub fn uuid32(x: u32) -> str {
+    let out = ""
+    lower_hex(mut out, x.to_u64(), 8)
+    out.push(BASE_TAIL)
+    out
+}
+
+priv fn short_value(s: str) -> Option<u64> {
+    if s.len() == 0 || s.len() > 8 { return .None }
+    let v: u64 = 0
+    for i in 0..s.len() {
+        let .Some(d) = hex_val(s.byte(i)) else { return .None }
+        v = v * 16 + d.to_u64()
+    }
+    .Some(v)
+}
+
+/// The canonical lower-case 128-bit form of `s`: a full UUID, or a 4- or 8-digit short form
+/// (optionally `0x`-prefixed) over the Bluetooth base UUID. BlueZ reports every UUID this way.
+pub fn normalize_uuid(s: str) -> str fails { Error } {
+    let t: str = s.trim()
+    let body: str = if t.starts_with("0x") || t.starts_with("0X") { t[2..t.len()].clone() } else { t.clone() }
+    if body.len() == 4 || body.len() == 8 {
+        let .Some(v) = short_value(body) else { fail Error.BadUuid(s.clone()) }
+        return uuid32(v.to_u32())
+    }
+    let u = try { std.Uuid.parse(t)? } catch { std.Malformed => fail Error.BadUuid(s.clone()) }
+    std.text.ascii_lower_str(u.text())
+}
+
+/// The 16-bit assigned number of `uuid` when it sits on the Bluetooth base UUID.
+pub fn short_uuid(uuid: str) -> Option<u16> {
+    let .Some(full) = (try normalize_uuid(uuid)).ok() else { return .None }
+    if !full.ends_with(BASE_TAIL) || !full.starts_with("0000") { return .None }
+    let head: str = full[4..8].clone()
+    let .Some(v) = short_value(head) else { return .None }
+    .Some(v.to_u16())
+}

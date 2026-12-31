@@ -1,0 +1,32 @@
+namespace bluetooth
+
+test "addresses parse and print" {
+    let a = Address.parse("aa:bb:cc:dd:ee:0f")?
+    assert a.octets == [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x0f]
+    assert a.text() == "AA:BB:CC:DD:EE:0F"
+    assert Address.parse("AA-BB-CC-DD-EE-0F")? == a
+    assert (try Address.parse("AA:BB:CC:DD:EE")).is_err()
+    assert (try Address.parse("AA:BB:CC:DD:EE:GG")).is_err()
+    assert (try Address.parse("AA:BB:CC:DD:EE:FF:")).is_err()
+}
+
+test "device paths carry the address" {
+    let a = Address.parse("12:34:56:78:9A:BC")?
+    let p = device_path("/org/bluez/hci0", a)
+    assert p == "/org/bluez/hci0/dev_12_34_56_78_9A_BC"
+    assert Address.from_device_path(p) == .Some(a)
+    assert Address.from_device_path("/org/bluez/hci0/dev_12_34_56_78_9A_BC/service0010") == .Some(a)
+    assert Address.from_device_path("/org/bluez/hci0") == .None
+}
+
+test "uuids normalize from short and long forms" {
+    let hr = "0000180d-0000-1000-8000-00805f9b34fb"
+    assert uuid16(0x180d) == hr
+    assert normalize_uuid("180D")? == hr
+    assert normalize_uuid("0x180d")? == hr
+    assert normalize_uuid("0000180D-0000-1000-8000-00805F9B34FB")? == hr
+    assert normalize_uuid("6e400001-b5a3-f393-e0a9-e50e24dcca9e")? == "6e400001-b5a3-f393-e0a9-e50e24dcca9e"
+    assert (try normalize_uuid("zz")).is_err()
+    assert short_uuid(hr) == .Some(0x180d)
+    assert short_uuid("6e400001-b5a3-f393-e0a9-e50e24dcca9e") == .None
+}

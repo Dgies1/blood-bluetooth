@@ -1,0 +1,15 @@
+/// `bluetooth`: Bluetooth Low Energy and Classic RFCOMM for Blood (`namespace bluetooth`).
+/// On Linux, `Session` drives BlueZ over the system D-Bus (`pkg/dbus`): adapters, scanning,
+/// connecting, pairing, and reading, writing and subscribing to GATT characteristics, with no
+/// root needed. `Rfcomm` opens Classic RFCOMM stream sockets (`AF_BLUETOOTH`) through a small
+/// `socket`/`connect` binding. macOS (CoreBluetooth) and Windows backends are not written yet:
+/// every entry point fails `Error.Unsupported` there.
+Package {
+    name: "bluetooth"
+    src: "."
+    caps: [.Env]
+    deps: [Dep { name: "dbus", caps: [.Env], allow_ffi: true }]
+    ffi: Ffi {
+        symbols: ["socket", "connect"]
+    }
+}

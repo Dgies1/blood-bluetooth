@@ -1,0 +1,202 @@
+/// D-Bus messages: the fixed header, header fields, body, and framing on a byte stream.
+namespace dbus
+
+/// What a message is.
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Call,
+    Return,
+    Error,
+    Signal,
+}
+
+/// Header flag: the caller wants no reply.
+pub const NO_REPLY_EXPECTED: u8 = 1
+/// Header flag: do not start the destination service.
+pub const NO_AUTO_START: u8 = 2
+
+/// One D-Bus message. Empty strings and a `0` `reply_serial` mean the header field is absent.
+@derive(Eq, Show)
+pub struct Message {
+    pub kind: Kind,
+    pub flags: u8 = 0,
+    pub serial: u32 = 0,
+    pub path: str = "",
+    pub interface: str = "",
+    pub member: str = "",
+    pub error_name: str = "",
+    pub reply_serial: u32 = 0,
+    pub destination: str = "",
+    pub sender: str = "",
+    pub body: Vec<Value> = [],
+}
+
+/// Where a method call goes: method `member` of `interface` on object `path` at peer `destination`.
+@derive(Eq, Show)
+pub struct Method {
+    pub destination: str,
+    pub path: str,
+    pub interface: str,
+    pub member: str,
+}
+
+/// One property: `name` of `interface` on object `path` at peer `destination`.
+@derive(Eq, Show)
+pub struct Property {
+    pub destination: str,
+    pub path: str,
+    pub interface: str,
+    pub name: str,
+}
+
+/// A call of method `to`, carrying `body`.
+pub fn Message.call(to: Method, move body: Vec<Value>) -> Message {
+    Message {
+        kind: .Call,
+        path: to.path.clone(),
+        interface: to.interface.clone(),
+        member: to.member.clone(),
+        destination: to.destination.clone(),
+        body,
+    }
+}
+
+/// The signature of `m`'s body.
+pub fn Message.signature(m: Message) -> str {
+    let s = ""
+    for v in m.body { s.push(v.signature()) }
+    s
+}
+
+/// The first body value as a string, such as the text of an error reply.
+pub fn Message.first_str(m: Message) -> Option<str> {
+    let .Some(v) = m.body.get_view(0) else { return .None }
+    v.as_str()
+}
+
+priv fn kind_code(k: Kind) -> u8 {
+    match k {
+        .Call => 1,
+        .Return => 2,
+        .Error => 3,
+        .Signal => 4,
+    }
+}
+
+priv fn field(code: u8, move v: Value) -> Value {
+    .Struct([.Byte(code), variant(move v)])
+}
+
+/// The wire bytes of `m` (little-endian). Fails when a value does not marshal or a field is
+/// missing for the kind (`path`/`member` on calls and signals, `interface` on signals,
+/// `error_name` on errors, `reply_serial` on returns and errors), or `serial` is `0`.
+pub fn Message.encode(m: Message) -> Vec<u8> fails { WireError } {
+    if m.serial == 0 { fail WireError.Malformed("serial must be nonzero") }
+    match m.kind {
+        .Call => if m.path.is_empty() || m.member.is_empty() { fail WireError.Malformed("call needs path and member") },
+        .Signal => if m.path.is_empty() || m.member.is_empty() || m.interface.is_empty() {
+            fail WireError.Malformed("signal needs path, interface and member")
+        },
+        .Error => if m.error_name.is_empty() || m.reply_serial == 0 { fail WireError.Malformed("error needs name and reply serial") },
+        .Return => if m.reply_serial == 0 { fail WireError.Malformed("return needs reply serial") },
+    }
+    let fields: Vec<Value> = []
+    if !m.path.is_empty() { fields.push(field(1, .Path(m.path.clone()))) }
+    if !m.interface.is_empty() { fields.push(field(2, .Str(m.interface.clone()))) }
+    if !m.member.is_empty() { fields.push(field(3, .Str(m.member.clone()))) }
+    if !m.error_name.is_empty() { fields.push(field(4, .Str(m.error_name.clone()))) }
+    if m.reply_serial != 0 { fields.push(field(5, .U32(m.reply_serial))) }
+    if !m.destination.is_empty() { fields.push(field(6, .Str(m.destination.clone()))) }
+    if !m.sender.is_empty() { fields.push(field(7, .Str(m.sender.clone()))) }
+    let sig = m.signature()
+    if !sig.is_empty() { fields.push(field(8, .Sig(sig))) }
+
+    let b = std.bytes.Bytes.with_capacity(128)
+    b.push_byte('l')
+    b.push_byte(kind_code(m.kind))
+    b.push_byte(m.flags)
+    b.push_byte(1)
+    b.push_u32_le(0)
+    b.push_u32_le(m.serial)
+    put_value(mut b, .Array(Array { elem: "(yv)", items: fields }))?
+    while b.len() % 8 != 0 { b.push_byte(0) }
+    let body_start = b.len()
+    for v in m.body { put_value(mut b, v)? }
+    let body_len = b.len() - body_start
+    if b.len() > MAX_MESSAGE { fail WireError.TooLarge }
+    let x = body_len.to_u32()
+    b.set(4, (x & 0xff).to_u8())
+    b.set(5, ((x >> 8) & 0xff).to_u8())
+    b.set(6, ((x >> 16) & 0xff).to_u8())
+    b.set(7, (x >> 24).to_u8())
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// The total length of the message at the front of `buf`, or `None` while fewer than 16 bytes
+/// have arrived. Fails on a bad byte order, protocol version, or a length past [[MAX_MESSAGE]].
+pub fn frame_len(buf: [u8]) -> Option<u64> fails { WireError } {
+    if buf.len() < 16 { return .None }
+    let big = match buf[0] {
+        'l' => false,
+        'B' => true,
+        _ => fail WireError.Malformed("unknown byte order"),
+    }
+    if buf[3] != 1 { fail WireError.Malformed("unsupported protocol version") }
+    let body = if big { std.bytes.load_u32_be(buf, 4) } else { std.bytes.load_u32_le(buf, 4) }
+    let fields = if big { std.bytes.load_u32_be(buf, 12) } else { std.bytes.load_u32_le(buf, 12) }
+    let header = 16 + fields.to_u64()
+    let padded = (header + 7) / 8 * 8
+    let total = padded + body.to_u64()
+    if total > MAX_MESSAGE { fail WireError.TooLarge }
+    .Some(total)
+}
+
+/// Decodes the one whole message in `buf` (exactly [[frame_len]] bytes).
+pub fn decode(buf: [u8]) -> Message fails { WireError } {
+    let .Some(total) = frame_len(buf)? else { fail WireError.Truncated }
+    if buf.len() != total { fail WireError.Malformed("frame length mismatch") }
+    let kind: Kind = match buf[1] {
+        1 => .Call,
+        2 => .Return,
+        3 => .Error,
+        4 => .Signal,
+        _ => fail WireError.Malformed("unknown message type"),
+    }
+    let r = Reader { pos: 12, big: buf[0] == 'B' }
+    let serial = if r.big { std.bytes.load_u32_be(buf, 8) } else { std.bytes.load_u32_le(buf, 8) }
+    let m = Message { kind, flags: buf[2], serial }
+    let sig = ""
+    let fields = get_value(buf, mut r, "a(yv)")?
+    if fields is .Array(a) {
+        for f in a.items {
+            let .Struct(parts) = f else { continue }
+            let .Some(code_v) = parts.get_view(0) else { continue }
+            let .Some(val_v) = parts.get_view(1) else { continue }
+            let .Byte(code) = code_v else { continue }
+            let .Variant(inner) = val_v else { continue }
+            let v = inner.view()
+            match code {
+                1 => m.path = v.as_str() ?? "",
+                2 => m.interface = v.as_str() ?? "",
+                3 => m.member = v.as_str() ?? "",
+                4 => m.error_name = v.as_str() ?? "",
+                5 => if v is .U32(x) { m.reply_serial = x },
+                6 => m.destination = v.as_str() ?? "",
+                7 => m.sender = v.as_str() ?? "",
+                8 => sig = v.as_str() ?? "",
+                _ => {},
+            }
+        }
+    }
+    skip_to(buf, mut r, 8)?
+    m.body = get_values(buf, mut r, sig)?
+    if r.pos != buf.len() { fail WireError.Malformed("body shorter than its length") }
+    m
+}
+
+priv fn skip_to(buf: [u8], mut r: Reader, align: u64) fails { WireError } {
+    while r.pos % align != 0 {
+        if r.pos >= buf.len() { fail WireError.Truncated }
+        r.pos += 1
+    }
+}

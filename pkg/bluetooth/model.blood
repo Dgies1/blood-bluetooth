@@ -1,0 +1,234 @@
+/// What BlueZ reports: adapters, devices, GATT services and characteristics, and events.
+namespace bluetooth
+
+/// A local Bluetooth controller, such as `hci0`.
+@derive(Eq, Show)
+pub struct Adapter {
+    /// The BlueZ object path, such as `/org/bluez/hci0`.
+    pub path: str,
+    pub address: str,
+    pub name: str,
+    pub powered: bool,
+    pub discovering: bool,
+}
+
+/// Advertised manufacturer-specific data: a company identifier and its payload.
+@derive(Eq, Show)
+pub struct ManufacturerData {
+    pub company: u16,
+    pub data: Vec<u8>,
+}
+
+/// Advertised service data: a service UUID and its payload.
+@derive(Eq, Show)
+pub struct ServiceData {
+    pub uuid: str,
+    pub data: Vec<u8>,
+}
+
+/// A remote device BlueZ knows about, seen in a scan or remembered from before.
+@derive(Eq, Show)
+pub struct Device {
+    /// The BlueZ object path, such as `/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF`.
+    pub path: str,
+    pub address: str,
+    /// `"public"` or `"random"`.
+    pub address_type: str = "",
+    /// The advertised or remote name, when the device sent one.
+    pub name: Option<str> = .None,
+    /// The name to show: the user's alias, else the name, else the address.
+    pub alias: str = "",
+    /// Signal strength in dBm, present while the device is seen in an active scan.
+    pub rssi: Option<i16> = .None,
+    pub tx_power: Option<i16> = .None,
+    pub paired: bool = false,
+    pub trusted: bool = false,
+    pub connected: bool = false,
+    /// `true` once BlueZ has discovered the device's GATT services after connecting.
+    pub services_resolved: bool = false,
+    /// Advertised or discovered service UUIDs (lower-case, 128-bit).
+    pub uuids: Vec<str> = [],
+    pub manufacturer_data: Vec<ManufacturerData> = [],
+    pub service_data: Vec<ServiceData> = [],
+}
+
+/// A GATT service on a connected device.
+@derive(Eq, Show)
+pub struct Service {
+    pub path: str,
+    pub uuid: str,
+    pub primary: bool,
+    /// The path of the device it belongs to.
+    pub device: str,
+}
+
+/// A GATT characteristic: one readable, writable or notifying value of a service.
+@derive(Eq, Show)
+pub struct Characteristic {
+    pub path: str,
+    pub uuid: str,
+    /// The path of the service it belongs to.
+    pub service: str,
+    /// What it supports: `read`, `write`, `write-without-response`, `notify`, `indicate`, ...
+    pub flags: Vec<str>,
+}
+
+/// `true` when `c` lists `flag`, such as `"notify"`.
+pub fn Characteristic.supports(c: Characteristic, flag: str) -> bool {
+    for f in c.flags { if f == flag { return true } }
+    false
+}
+
+/// How a characteristic write is sent.
+@derive(Copy, Eq, Show)
+pub enum WriteMode {
+    /// Write Request: the device acknowledges it.
+    WithResponse,
+    /// Write Command: no acknowledgement, lower latency.
+    WithoutResponse,
+}
+
+/// Which devices a scan reports.
+@derive(Eq, Show)
+pub struct ScanFilter {
+    /// `"le"`, `"bredr"` (Classic) or `"auto"` (both).
+    pub transport: str = "le",
+    /// Only devices advertising one of these service UUIDs (any form [[normalize_uuid]] takes).
+    pub uuids: Vec<str> = [],
+    /// Only devices at least this strong, in dBm.
+    pub min_rssi: Option<i16> = .None,
+    /// Report every advertisement, not only changes.
+    pub duplicates: bool = false,
+}
+
+/// Something that happened, delivered by [[Session.next_event]].
+@derive(Eq, Show)
+pub enum Event {
+    /// A device appeared (for example during a scan).
+    DeviceFound(Device),
+    /// Properties of the device at `path` changed; `rssi` is set when a new advertisement came in.
+    DeviceChanged { path: str, rssi: Option<i16> },
+    /// The device at `path` connected.
+    Connected(str),
+    /// The device at `path` disconnected.
+    Disconnected(str),
+    /// BlueZ forgot the device at `path`.
+    DeviceRemoved(str),
+    /// A subscribed characteristic sent a new value.
+    Notification { characteristic: str, value: Vec<u8> },
+}
+
+// ---- parsing BlueZ property dictionaries ------------------------------------------------
+
+priv fn prop_str(props: dbus.Value, key: str) -> Option<str> {
+    let .Some(v) = props.lookup(key) else { return .None }
+    v.as_str()
+}
+
+priv fn prop_bool(props: dbus.Value, key: str) -> bool {
+    let .Some(v) = props.lookup(key) else { return false }
+    v.as_bool() ?? false
+}
+
+priv fn prop_i16(props: dbus.Value, key: str) -> Option<i16> {
+    let .Some(v) = props.lookup(key) else { return .None }
+    let .Some(x) = v.as_i64() else { return .None }
+    if x < -32768 || x > 32767 { return .None }
+    .Some(x.to_i16())
+}
+
+priv fn prop_strs(props: dbus.Value, key: str) -> Vec<str> {
+    let .Some(v) = props.lookup(key) else { return [] }
+    v.as_strs() ?? []
+}
+
+priv fn manufacturer_data(props: dbus.Value) -> Vec<ManufacturerData> {
+    let out: Vec<ManufacturerData> = []
+    let .Some(v) = props.lookup("ManufacturerData") else { return out }
+    let .Dict(d) = v else { return out }
+    for e in d.entries {
+        let .U16(company) = e.key else { continue }
+        let .Some(data) = e.value.as_bytes() else { continue }
+        out.push(ManufacturerData { company, data })
+    }
+    out
+}
+
+priv fn service_data(props: dbus.Value) -> Vec<ServiceData> {
+    let out: Vec<ServiceData> = []
+    let .Some(v) = props.lookup("ServiceData") else { return out }
+    let .Dict(d) = v else { return out }
+    for e in d.entries {
+        let .Some(uuid) = e.key.as_str() else { continue }
+        let .Some(data) = e.value.as_bytes() else { continue }
+        out.push(ServiceData { uuid, data })
+    }
+    out
+}
+
+/// The adapter at `path` described by its `org.bluez.Adapter1` properties.
+pub fn Adapter.from_props(path: str, props: dbus.Value) -> Adapter {
+    Adapter {
+        path: path.clone(),
+        address: prop_str(props, "Address") ?? "",
+        name: prop_str(props, "Alias") ?? (prop_str(props, "Name") ?? ""),
+        powered: prop_bool(props, "Powered"),
+        discovering: prop_bool(props, "Discovering"),
+    }
+}
+
+/// The device at `path` described by its `org.bluez.Device1` properties.
+pub fn Device.from_props(path: str, props: dbus.Value) -> Device {
+    let address = prop_str(props, "Address") ?? ""
+    let name = prop_str(props, "Name")
+    let alias = prop_str(props, "Alias") ?? (name.clone() ?? address.clone())
+    Device {
+        path: path.clone(),
+        address,
+        address_type: prop_str(props, "AddressType") ?? "",
+        name,
+        alias,
+        rssi: prop_i16(props, "RSSI"),
+        tx_power: prop_i16(props, "TxPower"),
+        paired: prop_bool(props, "Paired"),
+        trusted: prop_bool(props, "Trusted"),
+        connected: prop_bool(props, "Connected"),
+        services_resolved: prop_bool(props, "ServicesResolved"),
+        uuids: prop_strs(props, "UUIDs"),
+        manufacturer_data: manufacturer_data(props),
+        service_data: service_data(props),
+    }
+}
+
+/// The service at `path` described by its `org.bluez.GattService1` properties.
+pub fn Service.from_props(path: str, props: dbus.Value) -> Service {
+    Service {
+        path: path.clone(),
+        uuid: prop_str(props, "UUID") ?? "",
+        primary: prop_bool(props, "Primary"),
+        device: prop_str(props, "Device") ?? "",
+    }
+}
+
+/// The characteristic at `path` described by its `org.bluez.GattCharacteristic1` properties.
+pub fn Characteristic.from_props(path: str, props: dbus.Value) -> Characteristic {
+    Characteristic {
+        path: path.clone(),
+        uuid: prop_str(props, "UUID") ?? "",
+        service: prop_str(props, "Service") ?? "",
+        flags: prop_strs(props, "Flags"),
+    }
+}
+
+/// The scan filter as the `a{sv}` `Adapter1.SetDiscoveryFilter` takes.
+pub fn ScanFilter.to_value(f: ScanFilter) -> dbus.Value fails { Error } {
+    let entries: Vec<dbus.DictEntry> = [dbus.sv("Transport", .Str(f.transport.clone()))]
+    if !f.uuids.is_empty() {
+        let full: Vec<str> = []
+        for u in f.uuids { full.push(normalize_uuid(u)?) }
+        entries.push(dbus.sv("UUIDs", dbus.str_array(full)))
+    }
+    if f.min_rssi is .Some(r) { entries.push(dbus.sv("RSSI", .I16(r))) }
+    entries.push(dbus.sv("DuplicateData", .Bool(f.duplicates)))
+    dbus.sv_dict(entries)
+}

@@ -1,0 +1,4 @@
+/// The packages a bare command sees: `pkg/dbus` (D-Bus client) and `pkg/bluetooth` (BLE + RFCOMM).
+Workspace {
+    members: ["pkg/**", "apps/*"]
+}

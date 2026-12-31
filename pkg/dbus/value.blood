@@ -1,0 +1,189 @@
+/// The D-Bus value model.
+namespace dbus
+
+/// One D-Bus value of any type.
+@derive(Eq, Show)
+pub enum Value {
+    Byte(u8),
+    Bool(bool),
+    I16(i16),
+    U16(u16),
+    I32(i32),
+    U32(u32),
+    I64(i64),
+    U64(u64),
+    Double(f64),
+    Str(str),
+    Path(str),
+    Sig(str),
+    Array(Array),
+    Dict(Dict),
+    Struct(Vec<Value>),
+    Variant(Box<Value>),
+    Fd(u32),
+}
+
+/// An `a<elem>` array; `elem` is the element signature, kept so an empty array still marshals.
+@derive(Eq, Show)
+pub struct Array {
+    pub elem: str,
+    pub items: Vec<Value>,
+}
+
+/// One `{kv}` entry of a [[Dict]].
+@derive(Eq, Show)
+pub struct DictEntry {
+    pub key: Value,
+    pub value: Value,
+}
+
+/// An `a{kv}` dictionary with key signature `key` and value signature `value`.
+@derive(Eq, Show)
+pub struct Dict {
+    pub key: str,
+    pub value: str,
+    pub entries: Vec<DictEntry>,
+}
+
+/// The signature of `v`, such as `"a{sv}"`.
+pub fn Value.signature(v: Value) -> str {
+    match v {
+        .Byte(_) => "y",
+        .Bool(_) => "b",
+        .I16(_) => "n",
+        .U16(_) => "q",
+        .I32(_) => "i",
+        .U32(_) => "u",
+        .I64(_) => "x",
+        .U64(_) => "t",
+        .Double(_) => "d",
+        .Str(_) => "s",
+        .Path(_) => "o",
+        .Sig(_) => "g",
+        .Fd(_) => "h",
+        .Variant(_) => "v",
+        .Array(a) => "a${a.elem}",
+        .Dict(d) => "a{${d.key}${d.value}}",
+        .Struct(fields) => {
+            let s = "("
+            for f in fields { s.push(f.signature()) }
+            s.push(")")
+            s
+        },
+    }
+}
+
+/// A `Variant` wrapping `v`.
+pub fn variant(move v: Value) -> Value { .Variant(Box.new(move v)) }
+
+/// An `as` array of strings.
+pub fn str_array(items: [str]) -> Value {
+    let out: Vec<Value> = []
+    for s in items { out.push(.Str(s.clone())) }
+    .Array(Array { elem: "s", items: out })
+}
+
+/// The string inside a `Str`, `Path` or `Sig` value.
+pub fn Value.as_str(v: Value) -> Option<str> {
+    match v {
+        .Str(s) | .Path(s) | .Sig(s) => .Some(s.clone()),
+        .Variant(inner) => inner.view().as_str(),
+        _ => .None,
+    }
+}
+
+test "signature of nested containers" {
+    let d = Value.Dict(Dict { key: "s", value: "v", entries: [] })
+    assert d.signature() == "a{sv}"
+    let st = Value.Struct([.Path("/a"), variant(.U32(1))])
+    assert st.signature() == "(ov)"
+    assert str_array(["x"]).signature() == "as"
+}
+
+/// `v` with any `Variant` layers removed.
+pub fn Value.unwrap(v: Value) -> Value {
+    match v {
+        .Variant(inner) => inner.view().unwrap(),
+        other => other.clone(),
+    }
+}
+
+/// The `bool` inside `v` (through variants).
+pub fn Value.as_bool(v: Value) -> Option<bool> {
+    match v.unwrap() {
+        .Bool(x) => .Some(x),
+        _ => .None,
+    }
+}
+
+/// The integer inside `v` (through variants) as `i64`, for every integer type but `t` above `i64`.
+pub fn Value.as_i64(v: Value) -> Option<i64> {
+    match v.unwrap() {
+        .Byte(x) => .Some(x.to_i64()),
+        .I16(x) => .Some(x.to_i64()),
+        .U16(x) => .Some(x.to_i64()),
+        .I32(x) => .Some(x.to_i64()),
+        .U32(x) => .Some(x.to_i64()),
+        .I64(x) => .Some(x),
+        .U64(x) => if x <= std.i64.MAX.to_u64() { .Some(x.to_i64()) } else { .None },
+        _ => .None,
+    }
+}
+
+/// The bytes of an `ay` array (through variants).
+pub fn Value.as_bytes(v: Value) -> Option<Vec<u8>> {
+    let .Array(a) = v.unwrap() else { return .None }
+    let out: Vec<u8> = []
+    for item in a.items {
+        let .Byte(b) = item else { return .None }
+        out.push(b)
+    }
+    .Some(out)
+}
+
+/// The strings of an `as` or `ao` array (through variants).
+pub fn Value.as_strs(v: Value) -> Option<Vec<str>> {
+    let .Array(a) = v.unwrap() else { return .None }
+    let out: Vec<str> = []
+    for item in a.items {
+        let .Some(s) = item.as_str() else { return .None }
+        out.push(s)
+    }
+    .Some(out)
+}
+
+/// The value under string key `key` of an `a{s*}` dictionary (through variants on both).
+pub fn Value.lookup(v: Value, key: str) -> Option<Value> {
+    let .Dict(d) = v.unwrap() else { return .None }
+    for e in d.entries {
+        if e.key.as_str() == .Some(key.clone()) { return .Some(e.value.unwrap()) }
+    }
+    .None
+}
+
+/// An `ay` array holding `bytes`.
+pub fn byte_array(bytes: [u8]) -> Value {
+    let items: Vec<Value> = []
+    for b in bytes { items.push(.Byte(b)) }
+    .Array(Array { elem: "y", items })
+}
+
+/// One `{sv}` entry: `key` mapped to `value` wrapped in a variant.
+pub fn sv(key: str, move value: Value) -> DictEntry {
+    DictEntry { key: .Str(key.clone()), value: variant(move value) }
+}
+
+/// An `a{sv}` dictionary of `entries` (build them with [[sv]]).
+pub fn sv_dict(move entries: Vec<DictEntry>) -> Value {
+    .Dict(Dict { key: "s", value: "v", entries })
+}
+
+test "accessors see through variants" {
+    let d = sv_dict([sv("RSSI", .I16(-70)), sv("Paired", .Bool(true)), sv("Data", byte_array([1, 2]))])
+    assert d.lookup("RSSI") == .Some(.I16(-70))
+    assert (d.lookup("RSSI") ?? .Byte(0)).as_i64() == .Some(-70)
+    assert (d.lookup("Paired") ?? .Byte(0)).as_bool() == .Some(true)
+    assert (d.lookup("Data") ?? .Byte(0)).as_bytes() == .Some([1, 2])
+    assert d.lookup("Nope") == .None
+    assert variant(str_array(["a", "b"])).as_strs() == .Some(["a", "b"])
+}

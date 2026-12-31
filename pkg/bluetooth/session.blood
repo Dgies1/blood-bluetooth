@@ -1,0 +1,405 @@
+/// `Session`: a BlueZ client over the system D-Bus for one adapter.
+namespace bluetooth
+
+priv const BLUEZ: str = "org.bluez"
+priv const ADAPTER: str = "org.bluez.Adapter1"
+priv const DEVICE: str = "org.bluez.Device1"
+priv const SERVICE: str = "org.bluez.GattService1"
+priv const CHARACTERISTIC: str = "org.bluez.GattCharacteristic1"
+priv const PROPERTIES: str = "org.freedesktop.DBus.Properties"
+priv const OBJECT_MANAGER: str = "org.freedesktop.DBus.ObjectManager"
+priv const MATCH_RULE: str = "type='signal',sender='org.bluez'"
+priv const CALL_MS: u64 = 10_000
+/// How long a connect or pair may take: BlueZ itself gives up after about 30 seconds.
+priv const LONG_CALL_MS: u64 = 45_000
+
+/// A connection to BlueZ, bound to one adapter. Close it with [[Session.close]].
+pub linear struct Session {
+    priv bus: dbus.Conn,
+    priv pending: Vec<Event>,
+    /// The adapter's object path, such as `/org/bluez/hci0`.
+    pub adapter: str,
+}
+
+/// One object from `GetManagedObjects`: its path and its `a{sa{sv}}` interfaces.
+priv struct Object {
+    path: str,
+    ifaces: dbus.Value,
+}
+
+priv fn bus_err(e: dbus.Error) -> Error {
+    match e {
+        dbus.Error.Timeout => Error.Timeout,
+        other => Error.Bus(other.clone()),
+    }
+}
+
+priv fn supported() fails { Error } {
+    if !(std.os.target() is .Linux) { fail Error.Unsupported }
+}
+
+// ---- opening -----------------------------------------------------------------------------
+
+/// Opens a session on the first adapter (by path, so `hci0` before `hci1`).
+pub fn Session.open() -> Session needs { std.os.Libc, std.sys.Env } fails { Error } {
+    Session.open_on("")?
+}
+
+/// Opens a session on adapter `name` (such as `"hci1"`); `""` picks the first.
+pub fn Session.open_on(name: str) -> Session needs { std.os.Libc, std.sys.Env } fails { Error } {
+    supported()?
+    let bus = try { dbus.Conn.system()? } catch { e => fail bus_err(e) }
+    let s = Session { bus, pending: [], adapter: "" }
+    let setup: Option<Error> = try {
+        let adapters = s.adapters()?
+        let want = if name.is_empty() { "" } else { "/org/bluez/${name}" }
+        for a in adapters {
+            if s.adapter.is_empty() && (want.is_empty() || a.path == want) { s.adapter = a.path.clone() }
+        }
+        if s.adapter.is_empty() { fail Error.NoAdapter }
+        try { s.bus.add_match(MATCH_RULE)? } catch { e => fail bus_err(e) }
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    if setup is .Some(e) {
+        s.close()
+        fail e
+    }
+    s
+}
+
+/// Closes the session. Subscriptions and scans it started end with it.
+pub fn Session.close(move s: Session) needs { std.os.Libc } {
+    let Session { bus, pending: _, adapter: _ } = move s
+    bus.close()
+}
+
+// ---- plumbing ----------------------------------------------------------------------------
+
+priv fn call(mut s: Session, path: str, iface: str, member: str, move args: Vec<dbus.Value>, timeout_ms: u64) -> Vec<dbus.Value> needs { std.os.Libc } fails { Error } {
+    let to = dbus.Method { destination: BLUEZ, path: path.clone(), interface: iface.clone(), member: member.clone() }
+    let m = dbus.Message.call(to, move args)
+    let reply = try { s.bus.call(move m, timeout_ms)? } catch {
+        dbus.Error.Remote { name, .. } if name == "org.freedesktop.DBus.Error.UnknownObject" => fail Error.NotFound(path.clone()),
+        e => fail bus_err(e),
+    }
+    reply.body
+}
+
+priv fn set_prop(mut s: Session, path: str, iface: str, name: str, move value: dbus.Value) needs { std.os.Libc } fails { Error } {
+    let _ = call(mut s, path, PROPERTIES, "Set", [.Str(iface.clone()), .Str(name.clone()), dbus.variant(move value)], CALL_MS)?
+}
+
+priv fn get_prop(mut s: Session, path: str, iface: str, name: str) -> dbus.Value needs { std.os.Libc } fails { Error } {
+    let body = call(mut s, path, PROPERTIES, "Get", [.Str(iface.clone()), .Str(name.clone())], CALL_MS)?
+    let .Some(v) = body.get_view(0) else { fail Error.NotFound(name.clone()) }
+    v.unwrap()
+}
+
+priv fn objects(mut s: Session) -> Vec<Object> needs { std.os.Libc } fails { Error } {
+    let body = call(mut s, "/", OBJECT_MANAGER, "GetManagedObjects", [], CALL_MS)?
+    let out: Vec<Object> = []
+    let .Some(top) = body.get_view(0) else { return out }
+    let .Dict(d) = top else { return out }
+    for e in d.entries {
+        let .Some(path) = e.key.as_str() else { continue }
+        out.push(Object { path, ifaces: e.value.clone() })
+    }
+    out
+}
+
+// ---- adapters ----------------------------------------------------------------------------
+
+/// Every adapter BlueZ knows, sorted by path.
+pub fn Session.adapters(mut s: Session) -> Vec<Adapter> needs { std.os.Libc } fails { Error } {
+    let out: Vec<Adapter> = []
+    for o in objects(mut s)? {
+        if o.ifaces.lookup(ADAPTER) is .Some(props) { out.push(Adapter.from_props(o.path, props)) }
+    }
+    out.sort_by { a, b => std.text.cmp(a.path, b.path) }
+    out
+}
+
+/// This session's adapter, freshly read.
+pub fn Session.adapter_info(mut s: Session) -> Adapter needs { std.os.Libc } fails { Error } {
+    let path = s.adapter.clone()
+    for a in s.adapters()? { if a.path == path { return a.clone() } }
+    fail Error.NoAdapter
+}
+
+/// Turns the adapter's radio on or off.
+pub fn Session.set_powered(mut s: Session, on: bool) needs { std.os.Libc } fails { Error } {
+    let path = s.adapter.clone()
+    set_prop(mut s, path, ADAPTER, "Powered", .Bool(on))?
+}
+
+// ---- devices and scanning ----------------------------------------------------------------
+
+/// Every device BlueZ knows on this adapter: ones seen lately and ones paired before.
+pub fn Session.devices(mut s: Session) -> Vec<Device> needs { std.os.Libc } fails { Error } {
+    let prefix = "${s.adapter}/"
+    let out: Vec<Device> = []
+    for o in objects(mut s)? {
+        if !o.path.starts_with(prefix) { continue }
+        if o.ifaces.lookup(DEVICE) is .Some(props) { out.push(Device.from_props(o.path, props)) }
+    }
+    out
+}
+
+/// The device with address `address` (any form [[Address.parse]] takes).
+pub fn Session.device(mut s: Session, address: str) -> Device needs { std.os.Libc } fails { Error } {
+    let a = Address.parse(address)?
+    let path = device_path(s.adapter, a)
+    for d in s.devices()? { if d.path == path { return d.clone() } }
+    fail Error.NotFound(address.clone())
+}
+
+/// The device with address `address`, scanning up to `timeout_ms` for it when BlueZ does not
+/// know it right now (BlueZ forgets unpaired devices shortly after a scan ends).
+pub fn Session.find(mut s: Session, address: str, timeout_ms: u64) -> Device needs { std.os.Libc } fails { Error } {
+    let known = try { s.device(address)? }
+    if known is .Ok(d) { return d }
+    let path = device_path(s.adapter, Address.parse(address)?)
+    s.start_scan(ScanFilter { transport: "auto" })?
+    let deadline = std.perf.now_ns() + timeout_ms * 1_000_000
+    let seen = false
+    let failed: Option<Error> = try {
+        loop {
+            let now = std.perf.now_ns()
+            if now >= deadline { break }
+            let .Some(ev) = read_event(mut s, (deadline - now) / 1_000_000)? else { break }
+            match ev {
+                .DeviceFound(d) => if d.path == path { seen = true },
+                .DeviceChanged { path: p, .. } => if p == path { seen = true },
+                other => s.pending.push(other),
+            }
+            if seen { break }
+        }
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    let stopped = try { s.stop_scan()? }
+    if failed is .Some(e) { fail e }
+    if stopped is .Err(e) { fail e }
+    if !seen { fail Error.NotFound(address.clone()) }
+    s.device(address)?
+}
+
+/// Starts discovery under `filter`. Devices then arrive as events; prefer [[Session.scan]]
+/// unless you want to react while scanning. Another program already scanning is not an error.
+pub fn Session.start_scan(mut s: Session, filter: ScanFilter) needs { std.os.Libc } fails { Error } {
+    let path = s.adapter.clone()
+    let _ = call(mut s, path, ADAPTER, "SetDiscoveryFilter", [filter.to_value()?], CALL_MS)?
+    let started = try { let _ = call(mut s, path, ADAPTER, "StartDiscovery", [], CALL_MS)? }
+    if started is .Err(e) {
+        if e.remote_name() != .Some("org.bluez.Error.InProgress") { fail e }
+    }
+}
+
+/// Stops the discovery this session started.
+pub fn Session.stop_scan(mut s: Session) needs { std.os.Libc } fails { Error } {
+    let path = s.adapter.clone()
+    let stopped = try { let _ = call(mut s, path, ADAPTER, "StopDiscovery", [], CALL_MS)? }
+    if stopped is .Err(e) {
+        if e.remote_name() != .Some("org.bluez.Error.Failed") { fail e }
+    }
+}
+
+/// Scans for `duration_ms` and returns the devices heard during it, strongest first. Other
+/// events that arrive meanwhile stay queued for [[Session.next_event]].
+pub fn Session.scan(mut s: Session, filter: ScanFilter, duration_ms: u64) -> Vec<Device> needs { std.os.Libc } fails { Error } {
+    s.start_scan(filter)?
+    let seen: Set<str> = Set.new()
+    let kept: Vec<Event> = []
+    let deadline = std.perf.now_ns() + duration_ms * 1_000_000
+    let failed: Option<Error> = try {
+        loop {
+            let now = std.perf.now_ns()
+            if now >= deadline { break }
+            let .Some(ev) = read_event(mut s, (deadline - now) / 1_000_000)? else { break }
+            match ev {
+                .DeviceFound(d) => { let _ = seen.insert(d.path.clone()) },
+                .DeviceChanged { path, rssi } => if rssi.is_some() { let _ = seen.insert(path.clone()) },
+                other => kept.push(other),
+            }
+        }
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    let stopped = try { s.stop_scan()? }
+    if failed is .Some(e) { fail e }
+    if stopped is .Err(e) { fail e }
+    for ev in kept { s.pending.push(ev.clone()) }
+    let out: Vec<Device> = []
+    for d in s.devices()? { if seen.contains(d.path) { out.push(d.clone()) } }
+    out.sort_by { a, b => stronger_first(a.rssi, b.rssi) }
+    out
+}
+
+// ---- connecting --------------------------------------------------------------------------
+
+/// Connects to the device at `path` and waits up to `timeout_ms` for its GATT services.
+pub fn Session.connect(mut s: Session, path: str, timeout_ms: u64) needs { std.os.Libc } fails { Error } {
+    let _ = call(mut s, path, DEVICE, "Connect", [], LONG_CALL_MS)?
+    let deadline = std.perf.now_ns() + timeout_ms * 1_000_000
+    loop {
+        if get_prop(mut s, path, DEVICE, "ServicesResolved")?.as_bool() == .Some(true) { return }
+        let now = std.perf.now_ns()
+        if now >= deadline { fail Error.Timeout }
+        if read_event(mut s, std.num.min((deadline - now) / 1_000_000, 250))? is .Some(ev) { s.pending.push(ev) }
+    }
+}
+
+/// Disconnects the device at `path`.
+pub fn Session.disconnect(mut s: Session, path: str) needs { std.os.Libc } fails { Error } {
+    let _ = call(mut s, path, DEVICE, "Disconnect", [], CALL_MS)?
+}
+
+/// Pairs with the device at `path`. Devices that need a PIN or confirmation need an agent
+/// registered (`bluetoothctl` runs one).
+pub fn Session.pair(mut s: Session, path: str) needs { std.os.Libc } fails { Error } {
+    let res = try { let _ = call(mut s, path, DEVICE, "Pair", [], LONG_CALL_MS)? }
+    if res is .Err(e) {
+        if e.remote_name() != .Some("org.bluez.Error.AlreadyExists") { fail e }
+    }
+}
+
+/// Marks the device at `path` trusted, so it may reconnect without asking.
+pub fn Session.trust(mut s: Session, path: str, trusted: bool) needs { std.os.Libc } fails { Error } {
+    set_prop(mut s, path, DEVICE, "Trusted", .Bool(trusted))?
+}
+
+/// Makes BlueZ forget the device at `path`, unpairing it.
+pub fn Session.forget(mut s: Session, path: str) needs { std.os.Libc } fails { Error } {
+    let adapter = s.adapter.clone()
+    let _ = call(mut s, adapter, ADAPTER, "RemoveDevice", [.Path(path.clone())], CALL_MS)?
+}
+
+// ---- GATT --------------------------------------------------------------------------------
+
+/// The GATT services of the connected device at `device`.
+pub fn Session.services(mut s: Session, device: str) -> Vec<Service> needs { std.os.Libc } fails { Error } {
+    let prefix = "${device}/"
+    let out: Vec<Service> = []
+    for o in objects(mut s)? {
+        if !o.path.starts_with(prefix) { continue }
+        if o.ifaces.lookup(SERVICE) is .Some(props) { out.push(Service.from_props(o.path, props)) }
+    }
+    out
+}
+
+/// The GATT characteristics of the connected device at `device`.
+pub fn Session.characteristics(mut s: Session, device: str) -> Vec<Characteristic> needs { std.os.Libc } fails { Error } {
+    let prefix = "${device}/"
+    let out: Vec<Characteristic> = []
+    for o in objects(mut s)? {
+        if !o.path.starts_with(prefix) { continue }
+        if o.ifaces.lookup(CHARACTERISTIC) is .Some(props) { out.push(Characteristic.from_props(o.path, props)) }
+    }
+    out
+}
+
+/// The characteristic with UUID `uuid` (any form [[normalize_uuid]] takes) on `device`.
+pub fn Session.characteristic(mut s: Session, device: str, uuid: str) -> Characteristic needs { std.os.Libc } fails { Error } {
+    let want = normalize_uuid(uuid)?
+    for c in s.characteristics(device)? { if c.uuid == want { return c.clone() } }
+    fail Error.NotFound(uuid.clone())
+}
+
+/// Reads the value of the characteristic at `path`.
+pub fn Session.read(mut s: Session, path: str) -> Vec<u8> needs { std.os.Libc } fails { Error } {
+    let body = call(mut s, path, CHARACTERISTIC, "ReadValue", [dbus.sv_dict([])], CALL_MS)?
+    let .Some(v) = body.get_view(0) else { fail Error.NotFound("value") }
+    v.as_bytes() ?? []
+}
+
+/// Writes `value` to the characteristic at `path`.
+pub fn Session.write(mut s: Session, path: str, value: [u8], mode: WriteMode) needs { std.os.Libc } fails { Error } {
+    let kind = match mode {
+        .WithResponse => "request",
+        .WithoutResponse => "command",
+    }
+    let opts = dbus.sv_dict([dbus.sv("type", .Str(kind))])
+    let _ = call(mut s, path, CHARACTERISTIC, "WriteValue", [dbus.byte_array(value), opts], CALL_MS)?
+}
+
+/// Subscribes to notifications or indications from the characteristic at `path`; new values
+/// arrive as `Event.Notification` from [[Session.next_event]].
+pub fn Session.subscribe(mut s: Session, path: str) needs { std.os.Libc } fails { Error } {
+    let res = try { let _ = call(mut s, path, CHARACTERISTIC, "StartNotify", [], CALL_MS)? }
+    if res is .Err(e) {
+        if e.remote_name() != .Some("org.bluez.Error.InProgress") { fail e }
+    }
+}
+
+/// Stops notifications from the characteristic at `path`.
+pub fn Session.unsubscribe(mut s: Session, path: str) needs { std.os.Libc } fails { Error } {
+    let _ = call(mut s, path, CHARACTERISTIC, "StopNotify", [], CALL_MS)?
+}
+
+// ---- events ------------------------------------------------------------------------------
+
+/// The next event, waiting up to `timeout_ms`; `None` when nothing happened in time.
+pub fn Session.next_event(mut s: Session, timeout_ms: u64) -> Option<Event> needs { std.os.Libc } fails { Error } {
+    if !s.pending.is_empty() {
+        let ev = try { s.pending.remove(0)? } catch { std.NotFound { .. } => return .None }
+        return .Some(ev)
+    }
+    read_event(mut s, timeout_ms)?
+}
+
+priv fn read_event(mut s: Session, timeout_ms: u64) -> Option<Event> needs { std.os.Libc } fails { Error } {
+    let deadline = std.perf.now_ns() + timeout_ms * 1_000_000
+    loop {
+        let now = std.perf.now_ns()
+        let left = if now >= deadline { 0 } else { (deadline - now) / 1_000_000 }
+        let got = try { s.bus.next(left)? } catch { e => fail bus_err(e) }
+        let .Some(m) = got else { return .None }
+        if event_of(m) is .Some(ev) { return .Some(ev) }
+        if left == 0 { return .None }
+    }
+}
+
+/// The event signal `m` from BlueZ stands for, if any.
+pub fn event_of(m: dbus.Message) -> Option<Event> {
+    if !(m.kind is .Signal) { return .None }
+    let arg0 = m.body.get_cloned(0) ?? .Byte(0)
+    let arg1 = m.body.get_cloned(1) ?? .Byte(0)
+    if m.interface == OBJECT_MANAGER && m.member == "InterfacesAdded" {
+        let .Some(path) = arg0.as_str() else { return .None }
+        let .Some(props) = arg1.lookup(DEVICE) else { return .None }
+        return .Some(.DeviceFound(Device.from_props(path, props)))
+    }
+    if m.interface == OBJECT_MANAGER && m.member == "InterfacesRemoved" {
+        let .Some(path) = arg0.as_str() else { return .None }
+        for iface in arg1.as_strs() ?? [] {
+            if iface == DEVICE { return .Some(.DeviceRemoved(path)) }
+        }
+        return .None
+    }
+    if m.interface == PROPERTIES && m.member == "PropertiesChanged" {
+        let iface = arg0.as_str() ?? ""
+        if iface == CHARACTERISTIC {
+            let .Some(v) = arg1.lookup("Value") else { return .None }
+            let .Some(bytes) = v.as_bytes() else { return .None }
+            return .Some(.Notification { characteristic: m.path.clone(), value: bytes })
+        }
+        if iface == DEVICE {
+            if arg1.lookup("Connected") is .Some(c) {
+                if c.as_bool() == .Some(true) { return .Some(.Connected(m.path.clone())) }
+                return .Some(.Disconnected(m.path.clone()))
+            }
+            return .Some(.DeviceChanged { path: m.path.clone(), rssi: prop_i16(arg1, "RSSI") })
+        }
+    }
+    .None
+}
+
+priv fn stronger_first(a: Option<i16>, b: Option<i16>) -> Ordering {
+    let x = a ?? -32768
+    let y = b ?? -32768
+    if x > y { .Less } else if x < y { .Greater } else { .Equal }
+}

@@ -1,0 +1,192 @@
+/// `btctl`: Bluetooth from the command line, built on `pkg/bluetooth`.
+namespace btctl
+
+priv const USAGE: str = """
+usage: btctl COMMAND [ARGS]
+
+  adapters                          list Bluetooth adapters
+  scan [SECONDS] [le|bredr|auto]    scan (default 5 s, le) and list devices heard
+  devices                           list every device BlueZ remembers
+  connect ADDR                      connect and list GATT services and characteristics
+  disconnect ADDR                   disconnect
+  pair ADDR                         pair and trust
+  forget ADDR                       unpair and remove
+  read ADDR UUID                    read a characteristic (hex)
+  write ADDR UUID HEX [--no-response]  write a characteristic
+  watch ADDR UUID [SECONDS]         subscribe and print notifications (default 30 s)
+  rfcomm ADDR CHANNEL [TEXT]        RFCOMM: send TEXT and print replies for 5 s
+"""
+
+priv fn out(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(s)?
+}
+
+priv fn hex(bytes: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let s = ""
+    for b in bytes {
+        let hi = (b >> 4).to_u64()
+        let lo = (b & 15).to_u64()
+        s.push(digits[hi..hi + 1])
+        s.push(digits[lo..lo + 1])
+    }
+    s
+}
+
+priv fn parse_hex(s: str) -> Vec<u8> fails { std.Malformed, std.Overflow } {
+    let clean = s.replace(" ", "").replace(":", "")
+    if clean.len() % 2 != 0 { fail std.Malformed { at: clean.len() } }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < clean.len() {
+        let pair: str = clean[i..i + 2].clone()
+        out.push(std.num.parse_u64_radix(pair, 16)?.to_u8())
+        i += 2
+    }
+    out
+}
+
+priv fn arg(args: [str], i: u64) -> str fails { bluetooth.Error } {
+    if i >= args.len() { fail bluetooth.Error.NotFound("argument ${i + 1}; run btctl with no arguments for usage") }
+    args[i].clone()
+}
+
+priv fn seconds(args: [str], i: u64, fallback: u64) -> u64 {
+    if i >= args.len() { return fallback }
+    std.num.parse_u64(args[i]) ?? fallback
+}
+
+priv fn show_device(d: bluetooth.Device) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let rssi = if d.rssi is .Some(r) { "${r} dBm" } else { "-" }
+    let flags = ""
+    if d.paired { flags.push(" paired") }
+    if d.connected { flags.push(" connected") }
+    let services: Vec<str> = []
+    for u in d.uuids {
+        if bluetooth.short_uuid(u) is .Some(x) { services.push(hex([(x >> 8).to_u8(), (x & 0xff).to_u8()])) } else { services.push(u.clone()) }
+    }
+    let svc = if services.is_empty() { "" } else { "  [${std.text.join(services, " ")}]" }
+    out("${d.address}  ${rssi}  ${d.alias}${flags}${svc}\n")?
+}
+
+priv fn device_path(mut s: bluetooth.Session, address: str) -> str needs { std.os.Libc } fails { bluetooth.Error } {
+    s.find(address, 15_000)?.path
+}
+
+priv fn run(args: [str]) needs { std.os.Libc, std.sys.Env, std.sys.Stdio, bluetooth.RfcommSys } fails { bluetooth.Error, std.sys.IoError } {
+    let cmd = arg(args, 0)?
+    if cmd == "rfcomm" {
+        let a = bluetooth.Address.parse(arg(args, 1)?)?
+        let ch = std.num.parse_u64(arg(args, 2)?) ?? 0
+        let link = bluetooth.Rfcomm.connect(a, ch.to_u8())?
+        defer link.close()
+        if args.len() > 3 { link.write(std.bytes.of_str("${args[3]}\r\n"))? }
+        let got: Vec<u8> = []
+        let deadline = std.perf.now_ns() + 5_000_000_000
+        while std.perf.now_ns() < deadline { let _ = link.read(mut got, 250)? }
+        out(std.text.from_utf8_slice(got) ?? hex(got))?
+        out("\n")?
+        return
+    }
+    let s = bluetooth.Session.open()?
+    defer s.close()
+    match cmd {
+        "adapters" => {
+            for a in s.adapters()? {
+                let on = if a.powered { "on" } else { "off" }
+                out("${a.path}  ${a.address}  ${a.name}  powered ${on}\n")?
+            }
+        },
+        "scan" => {
+            let secs = seconds(args, 1, 5)
+            let transport = if args.len() > 2 { args[2].clone() } else { "le" }
+            out("scanning ${s.adapter} for ${secs} s...\n")?
+            let found = s.scan(bluetooth.ScanFilter { transport }, secs * 1000)?
+            for d in found { show_device(d)? }
+            out("${found.len()} device(s)\n")?
+        },
+        "devices" => { for d in s.devices()? { show_device(d)? } },
+        "connect" => {
+            let p = device_path(mut s, arg(args, 1)?)?
+            s.connect(p, 30_000)?
+            for svc in s.services(p)? {
+                let short = if bluetooth.short_uuid(svc.uuid) is .Some(x) { " (0x${hex([(x >> 8).to_u8(), (x & 0xff).to_u8()])})" } else { "" }
+                out("service ${svc.uuid}${short}\n")?
+                for c in s.characteristics(p)? {
+                    if c.service != svc.path { continue }
+                    out("  char ${c.uuid}  [${std.text.join(c.flags, ", ")}]\n")?
+                }
+            }
+        },
+        "disconnect" => {
+            let p = device_path(mut s, arg(args, 1)?)?
+            s.disconnect(p)?
+        },
+        "pair" => {
+            let p = device_path(mut s, arg(args, 1)?)?
+            s.pair(p)?
+            s.trust(p, true)?
+            out("paired\n")?
+        },
+        "forget" => {
+            let p = device_path(mut s, arg(args, 1)?)?
+            s.forget(p)?
+            out("forgotten\n")?
+        },
+        "read" => {
+            let p = device_path(mut s, arg(args, 1)?)?
+            s.connect(p, 30_000)?
+            let c = s.characteristic(p, arg(args, 2)?)?
+            out("${hex(s.read(c.path)?)}\n")?
+        },
+        "write" => {
+            let p = device_path(mut s, arg(args, 1)?)?
+            let hex_arg = arg(args, 3)?
+            let .Some(bytes) = (try parse_hex(hex_arg)).ok() else { fail bluetooth.Error.NotFound("hex bytes in ${hex_arg}") }
+            let mode = if args.len() > 4 && args[4] == "--no-response" { bluetooth.WriteMode.WithoutResponse } else { bluetooth.WriteMode.WithResponse }
+            s.connect(p, 30_000)?
+            let c = s.characteristic(p, arg(args, 2)?)?
+            s.write(c.path, bytes, mode)?
+        },
+        "watch" => {
+            let p = device_path(mut s, arg(args, 1)?)?
+            s.connect(p, 30_000)?
+            let c = s.characteristic(p, arg(args, 2)?)?
+            s.subscribe(c.path)?
+            let deadline = std.perf.now_ns() + seconds(args, 3, 30) * 1_000_000_000
+            let gone = false
+            while std.perf.now_ns() < deadline {
+                match s.next_event(500)? {
+                    .Some(.Notification { characteristic, value }) => if characteristic == c.path { out("${hex(value)}\n")? },
+                    .Some(.Disconnected(dev)) => if dev == p {
+                        out("disconnected\n")?
+                        gone = true
+                        break
+                    },
+                    _ => {},
+                }
+            }
+            if !gone { s.unsubscribe(c.path)? }
+        },
+        _ => out(USAGE)?,
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.is_empty() {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    let failure: Option<str> = provide { std.os.Libc, bluetooth.RfcommSys } {
+        try { run(args)?; .None } catch {
+            std.sys.IoError { .. } => .Some("cannot write to stdout"),
+            e => .Some(std.text.show(e)),
+        }
+    }
+    if failure is .Some(msg) {
+        std.sys.Stdio.eprintln("btctl: ${msg}")
+        return 1
+    }
+    0
+}
