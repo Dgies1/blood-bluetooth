@@ -1,4 +1,4 @@
-/// A blocking D-Bus connection over a Unix-domain socket: SASL `EXTERNAL`, `Hello`, method
+/// A pollable D-Bus connection over a Unix-domain socket: SASL `EXTERNAL`, `Hello`, method
 /// calls matched to replies by serial, and a queue of signals that arrived meanwhile.
 namespace dbus
 
@@ -25,14 +25,35 @@ pub enum Error {
     Closed,
     /// The bus address names a transport this client does not speak.
     Address(str),
+    /// A synchronous call could not retain another pending message within [[Limits]].
+    /// Close and reconnect: the message that exceeded the limit was not retained.
+    QueueFull,
+}
+
+/// Per-connection resource bounds. Byte limits count encoded wire bytes, not decoded heap size.
+/// A message over `max_message_bytes` fails `Error.Wire(WireError.TooLarge)` before decoding.
+@derive(Copy)
+pub struct Limits {
+    pub max_message_bytes: u64 = MAX_MESSAGE,
+    pub max_queued_messages: u64 = 1024,
+    pub max_queued_bytes: u64 = 8_388_608,
+}
+
+priv struct Pending {
+    message: Message,
+    wire_bytes: u64,
 }
 
 /// An open, authenticated connection to a message bus.
 pub linear struct Conn {
     priv fd: std.os.Fd,
     priv rx: std.bytes.Bytes,
+    priv read_buffer: Vec<u8>,
     priv serial: u32,
-    priv queue: Vec<Message>,
+    priv unusable: bool,
+    priv queue: std.VecDeque<Pending>,
+    priv queued_bytes: u64,
+    priv limits: Limits,
     /// The unique name the bus gave us, such as `:1.42`.
     pub name: str,
 }
@@ -86,16 +107,16 @@ priv fn unescape(s: str) -> str fails { Error } {
 // ---- opening -----------------------------------------------------------------------------
 
 /// Connects to the system bus (`$DBUS_SYSTEM_BUS_ADDRESS`, else `/run/dbus/system_bus_socket`).
-pub fn Conn.system() -> Conn needs { std.os.Libc, std.sys.Env } fails { Error } {
+pub fn Conn.system(limits: Limits = Limits {}) -> Conn needs { std.os.Libc, std.sys.Env } fails { Error } {
     let path = match std.sys.Env.var("DBUS_SYSTEM_BUS_ADDRESS") {
         .Some(addr) => socket_path(addr)?,
         .None => SYSTEM_SOCKET,
     }
-    Conn.open(path)?
+    Conn.open(path, limits)?
 }
 
 /// Connects to the session bus (`$DBUS_SESSION_BUS_ADDRESS`, else `$XDG_RUNTIME_DIR/bus`).
-pub fn Conn.session() -> Conn needs { std.os.Libc, std.sys.Env } fails { Error } {
+pub fn Conn.session(limits: Limits = Limits {}) -> Conn needs { std.os.Libc, std.sys.Env } fails { Error } {
     let path = match std.sys.Env.var("DBUS_SESSION_BUS_ADDRESS") {
         .Some(addr) => socket_path(addr)?,
         .None => {
@@ -103,16 +124,18 @@ pub fn Conn.session() -> Conn needs { std.os.Libc, std.sys.Env } fails { Error }
             std.path.join(dir, "bus")
         },
     }
-    Conn.open(path)?
+    Conn.open(path, limits)?
 }
 
 /// Connects to the bus listening on Unix socket `path`, authenticates, and says `Hello`.
-pub fn Conn.open(path: str) -> Conn needs { std.os.Libc } fails { Error } {
+pub fn Conn.open(path: str, limits: Limits = Limits {}) -> Conn needs { std.os.Libc } fails { Error } {
     let fd = try { std.os.unix_connect(path)? } catch {
         std.os.Errno { code } => fail Error.Io(code),
     }
-    let c = Conn { fd, rx: std.bytes.Bytes.new(), serial: 0, queue: [], name: "" }
+    let c = Conn { fd, rx: std.bytes.Bytes.new(), read_buffer: Vec.filled(READ_CHUNK, 0), serial: 0, unusable: false,
+        queue: std.VecDeque.new(), queued_bytes: 0, limits, name: "" }
     let setup: Option<Error> = try {
+        try { std.os.set_nonblocking(c.fd)? } catch { std.os.Errno { code } => fail Error.Io(code) }
         authenticate(mut c)?
         let reply = c.call(Message.call(bus_method("Hello"), []), 5000)?
         c.name = reply.first_str() ?? ""
@@ -129,16 +152,51 @@ pub fn Conn.open(path: str) -> Conn needs { std.os.Libc } fails { Error } {
 
 /// Closes the connection.
 pub fn Conn.close(move c: Conn) needs { std.os.Libc } {
-    let Conn { fd, rx: _, serial: _, queue: _, name: _ } = move c
+    let Conn { fd, rx: _, read_buffer: _, serial: _, unusable: _, queue: _, queued_bytes: _, limits: _, name: _ } = move c
     std.os.close_quiet(move fd)
+}
+
+/// Borrows the socket for readiness monitoring (`POLLIN`, plus hangup/error handling).
+/// Do not read, write, close, or change its flags outside `Conn`. Drain [[Conn.try_receive]]
+/// before sleeping: queued messages and complete frames in Blood need not make the fd readable.
+pub fn Conn.borrow_fd(c: view Conn) -> std.os.BorrowedFd from { c } {
+    std.os.Fd.borrow(c.fd)
 }
 
 // ---- authentication ----------------------------------------------------------------------
 
-priv fn write_bytes(c: Conn, bytes: [u8]) needs { std.os.Libc } fails { Error } {
-    try { std.os.write_all(c.fd, bytes)? } catch {
-        std.os.Errno { code } => fail Error.Io(code),
+priv fn write_bytes(mut c: Conn, bytes: [u8], deadline: u64) needs { std.os.Libc } fails { Error } {
+    if c.unusable { fail Error.Closed }
+    // Any interrupted write may have sent a partial frame. Never reuse that stream.
+    c.unusable = true
+    let at: u64 = 0
+    while at < bytes.len() {
+        let now = std.perf.now_ns()
+        if now >= deadline { fail Error.Timeout }
+        let n = try { std.os.send(c.fd, bytes[at..bytes.len()])? } catch {
+            std.os.Errno { code } => {
+                if code != std.os.EAGAIN { fail Error.Io(code) }
+                let fds = std.os.poll_batch_fd(c.borrow_fd(), std.os.POLLOUT)
+                let left: i32 = std.num.min((deadline - now - 1) / 1_000_000 + 1, 2_147_483_647).to_i32()
+                let _: i32 = try { std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), left)? } catch {
+                    std.os.Errno { code } => if code == std.os.EINTR { 0 } else { fail Error.Io(code) },
+                }
+                continue
+            },
+        }
+        if n == 0 { fail Error.Closed }
+        at += n
     }
+    c.unusable = false
+}
+
+priv fn deadline_after(timeout_ms: u64) -> u64 {
+    let now = std.perf.now_ns()
+    now + std.num.min(timeout_ms, (std.u64.MAX - now) / 1_000_000) * 1_000_000
+}
+
+priv fn auth_write(mut c: Conn, bytes: [u8]) needs { std.os.Libc } fails { Error } {
+    write_bytes(mut c, bytes, deadline_after(5000))?
 }
 
 priv fn read_line(mut c: Conn) -> str needs { std.os.Libc } fails { Error } {
@@ -188,28 +246,28 @@ priv fn proc_uid() -> Option<str> needs { std.os.Libc } {
 }
 
 priv fn authenticate(mut c: Conn) needs { std.os.Libc } fails { Error } {
-    write_bytes(c, [0])?
-    write_bytes(c, "AUTH EXTERNAL\r\n")?
+    auth_write(mut c, [0])?
+    auth_write(mut c, "AUTH EXTERNAL\r\n")?
     let line = read_line(mut c)?
     if line.starts_with("DATA") {
-        write_bytes(c, "DATA\r\n")?
+        auth_write(mut c, "DATA\r\n")?
         let ok = read_line(mut c)?
         if ok.starts_with("OK ") {
-            write_bytes(c, "BEGIN\r\n")?
+            auth_write(mut c, "BEGIN\r\n")?
             return
         }
-        write_bytes(c, "CANCEL\r\n")?
+        auth_write(mut c, "CANCEL\r\n")?
         let _ = read_line(mut c)?
     } else if line.starts_with("OK ") {
-        write_bytes(c, "BEGIN\r\n")?
+        auth_write(mut c, "BEGIN\r\n")?
         return
     }
     // Fall back to naming our uid explicitly.
     let .Some(uid) = proc_uid() else { fail Error.Auth(line) }
-    write_bytes(c, "AUTH EXTERNAL ${hex_of(uid)}\r\n")?
+    auth_write(mut c, "AUTH EXTERNAL ${hex_of(uid)}\r\n")?
     let reply = read_line(mut c)?
     if !reply.starts_with("OK ") { fail Error.Auth(reply) }
-    write_bytes(c, "BEGIN\r\n")?
+    auth_write(mut c, "BEGIN\r\n")?
 }
 
 // ---- reading -----------------------------------------------------------------------------
@@ -238,29 +296,42 @@ priv fn wait_readable(c: Conn, timeout_ms: u64) -> bool needs { std.os.Libc } fa
     }
 }
 
-/// Reads whatever the socket holds into the buffer, waiting up to `timeout_ms`.
-priv fn fill(mut c: Conn, timeout_ms: u64) needs { std.os.Libc } fails { Error } {
-    if !wait_readable(c, timeout_ms)? { fail Error.Timeout }
-    let chunk: Vec<u8> = Vec.filled(READ_CHUNK, 0)
-    let n = try { std.os.read(c.fd, mut chunk)? } catch {
-        std.os.Errno { code } => fail Error.Io(code),
+/// Reads at most one chunk without waiting. The socket is nonblocking, including after a
+/// spurious readiness notification. Partial frames remain in `rx` for the next invocation.
+priv fn read_available(mut c: Conn) -> bool needs { std.os.Libc } fails { Error } {
+    let n = try { std.os.recv(c.fd, mut c.read_buffer)? } catch {
+        std.os.Errno { code } => if code == std.os.EAGAIN { return false } else { fail Error.Io(code) },
     }
     if n == 0 { fail Error.Closed }
-    c.rx.push_bytes(chunk.view_of()[0..n])
+    c.rx.push_bytes(c.read_buffer.view_of()[0..n])
+    true
 }
 
-/// The next whole message from the socket, or `None` when none arrives within `timeout_ms`.
-priv fn read_message(mut c: Conn, timeout_ms: u64) -> Option<Message> needs { std.os.Libc } fails { Error } {
+priv fn fill(mut c: Conn, timeout_ms: u64) needs { std.os.Libc } fails { Error } {
+    if !wait_readable(c, timeout_ms)? { fail Error.Timeout }
+    let _ = read_available(mut c)?
+}
+
+priv fn take_message(mut c: Conn) -> Option<Pending> fails { Error } {
+    let framed = try { frame_len(c.rx.view_of())? } catch { e => fail Error.Wire(e) }
+    let .Some(total) = framed else { return .None }
+    if total > c.limits.max_message_bytes { fail Error.Wire(WireError.TooLarge) }
+    if c.rx.len() < total { return .None }
+    let message = try { decode(c.rx.view_of()[0..total])? } catch { e => fail Error.Wire(e) }
+    drop_front(mut c, total)
+    .Some(Pending { message, wire_bytes: total })
+}
+
+/// The next whole message. A zero timeout still checks the socket once and never waits for a
+/// missing fragment. Each zero-timeout call performs at most one read, bounding dispatch work.
+priv fn read_message(mut c: Conn, timeout_ms: u64) -> Option<Pending> needs { std.os.Libc } fails { Error } {
+    if take_message(mut c)? is .Some(m) { return .Some(m) }
+    if timeout_ms == 0 {
+        let _ = read_available(mut c)?
+        return take_message(mut c)?
+    }
     let deadline = std.perf.now_ns() + timeout_ms * 1_000_000
     loop {
-        let framed = try { frame_len(c.rx.view_of())? } catch { e => fail Error.Wire(e) }
-        if framed is .Some(total) {
-            if c.rx.len() >= total {
-                let m = try { decode(c.rx.view_of()[0..total])? } catch { e => fail Error.Wire(e) }
-                drop_front(mut c, total)
-                return .Some(m)
-            }
-        }
         let now = std.perf.now_ns()
         if now >= deadline { return .None }
         let got = try { fill(mut c, (deadline - now) / 1_000_000 + 1)?; true } catch {
@@ -268,52 +339,89 @@ priv fn read_message(mut c: Conn, timeout_ms: u64) -> Option<Message> needs { st
             e => fail e,
         }
         if !got { return .None }
+        if take_message(mut c)? is .Some(m) { return .Some(m) }
     }
+}
+
+priv fn enqueue(mut c: Conn, move pending: Pending) fails { Error } {
+    if c.queue.len() >= c.limits.max_queued_messages ||
+        pending.wire_bytes > c.limits.max_queued_bytes - c.queued_bytes {
+        fail Error.QueueFull
+    }
+    c.queued_bytes += pending.wire_bytes
+    c.queue.push_back(move pending)
+}
+
+/// Receives any queued or incoming message, including returns and errors for [[Conn.send]].
+/// A remote error is returned as a message; only [[Conn.call]] turns it into `Error.Remote`.
+/// `None` at timeout zero can mean a partial frame: keep polling for its remaining bytes.
+/// Drain this method before waiting on [[Conn.borrow_fd]], including after a synchronous call.
+pub fn Conn.receive(mut c: Conn, timeout_ms: u64) -> Option<Message> needs { std.os.Libc } fails { Error } {
+    if c.unusable { fail Error.Closed }
+    if c.queue.pop_front() is .Some(pending) {
+        c.queued_bytes -= pending.wire_bytes
+        return .Some(pending.message)
+    }
+    let .Some(pending) = read_message(mut c, timeout_ms)? else { return .None }
+    .Some(pending.message)
+}
+
+/// Zero-wait [[Conn.receive]]. Returns one message or reads at most one chunk. Use a dispatch
+/// budget in an outer event loop so a continuous signal stream cannot starve other descriptors.
+pub fn Conn.try_receive(mut c: Conn) -> Option<Message> needs { std.os.Libc } fails { Error } {
+    c.receive(0)?
 }
 
 // ---- sending and calling -----------------------------------------------------------------
 
-/// Sends `m` with the next serial, which it returns.
-pub fn Conn.send(mut c: Conn, move m: Message) -> u32 needs { std.os.Libc } fails { Error } {
+priv fn send_until(mut c: Conn, move m: Message, deadline: u64) -> u32 needs { std.os.Libc } fails { Error } {
+    if c.unusable { fail Error.Closed }
     c.serial = if c.serial == std.u32.MAX { 1 } else { c.serial + 1 }
     m.serial = c.serial
     let bytes = try { m.encode()? } catch { e => fail Error.Wire(e) }
-    write_bytes(c, bytes)?
+    write_bytes(mut c, bytes, deadline)?
     m.serial
 }
 
-/// Calls `m` and waits up to `timeout_ms` for its reply. Messages that arrive meanwhile are kept
-/// for [[Conn.next]]. A D-Bus error reply fails `Error.Remote`.
+/// Sends `m` with the next serial, which it returns. The timeout bounds output backpressure;
+/// zero fails immediately. After a send failure close/reconnect: a partial frame may be on wire,
+/// and subsequent I/O fails `Error.Closed`. Does not wait for a reply.
+pub fn Conn.send(mut c: Conn, move m: Message, timeout_ms: u64 = 5000) -> u32 needs { std.os.Libc } fails { Error } {
+    send_until(mut c, move m, deadline_after(timeout_ms))?
+}
+
+/// Calls `m` with one `timeout_ms` budget covering both sending and waiting for its reply. Messages that arrive meanwhile are kept
+/// for [[Conn.receive]] / [[Conn.next]], bounded by [[Limits]]. Overflow fails `Error.QueueFull`
+/// rather than silently dropping a signal. A D-Bus error reply fails `Error.Remote`.
 pub fn Conn.call(mut c: Conn, move m: Message, timeout_ms: u64) -> Message needs { std.os.Libc } fails { Error } {
-    let serial = c.send(move m)?
-    let deadline = std.perf.now_ns() + timeout_ms * 1_000_000
+    let deadline = deadline_after(timeout_ms)
+    let serial = send_until(mut c, move m, deadline)?
     loop {
         let now = std.perf.now_ns()
         if now >= deadline { fail Error.Timeout }
-        let .Some(got) = read_message(mut c, (deadline - now) / 1_000_000 + 1)? else { fail Error.Timeout }
+        let .Some(pending) = read_message(mut c, (deadline - now) / 1_000_000 + 1)? else { fail Error.Timeout }
+        let got = pending.message
         if (got.kind is .Return | .Error) && got.reply_serial == serial {
             if got.kind is .Error {
                 fail Error.Remote { name: got.error_name.clone(), message: got.first_str() ?? "" }
             }
-            return got
+            let Pending { message, wire_bytes: _ } = move pending
+            return message
         }
-        c.queue.push(got)
+        enqueue(mut c, move pending)?
     }
 }
 
 /// The next queued or incoming signal or call, or `None` after `timeout_ms` with none.
 /// Replies to calls we are no longer waiting for are dropped.
 pub fn Conn.next(mut c: Conn, timeout_ms: u64) -> Option<Message> needs { std.os.Libc } fails { Error } {
-    if !c.queue.is_empty() {
-        let m = try { c.queue.remove(0)? } catch { std.NotFound { .. } => return .None }
-        return .Some(m)
-    }
     let deadline = std.perf.now_ns() + timeout_ms * 1_000_000
     loop {
         let now = std.perf.now_ns()
-        let left = if now >= deadline { 0 } else { (deadline - now) / 1_000_000 }
-        let .Some(got) = read_message(mut c, left)? else { return .None }
+        let left = if now >= deadline { 0 } else { (deadline - now) / 1_000_000 + 1 }
+        let .Some(got) = c.receive(left)? else { return .None }
         if got.kind is .Signal | .Call { return .Some(got) }
+        if std.perf.now_ns() >= deadline { return .None }
     }
 }
 

@@ -1,0 +1,358 @@
+namespace dbus
+
+// Socket pairs exercise transport framing and dispatch without a bus, Bluetooth, or host media.
+priv fn test_conn(move fd: std.os.Fd, limits: Limits = Limits {}) -> Conn {
+    Conn { fd, rx: std.bytes.Bytes.new(), read_buffer: Vec.filled(READ_CHUNK, 0), serial: 0, unusable: false, queue: std.VecDeque.new(),
+        queued_bytes: 0, limits, name: ":test" }
+}
+
+priv fn test_signal(serial: u32) -> Message {
+    Message { kind: .Signal, serial, path: "/test", interface: "org.test.Events",
+        member: "Changed", body: [.U32(serial)] }
+}
+
+priv fn test_return(serial: u32, reply_serial: u32) -> Message {
+    Message { kind: .Return, serial, reply_serial, body: [.Str("ok")] }
+}
+
+priv fn write_message(fd: std.os.Fd, message: Message) needs { std.os.Libc } fails { std.os.Errno, WireError } {
+    std.os.send_all(fd, message.encode()?)?
+}
+
+test "zero timeout checks an idle socket without waiting" {
+    provide { std.os.Libc } {
+        let (fd, peer) = std.os.unix_pair_nonblocking()?
+        defer std.os.close_quiet(move peer)
+        let c = test_conn(move fd)
+        defer c.close()
+        assert c.try_receive()?.is_none()
+        assert c.receive(0)?.is_none()
+        assert c.next(0)?.is_none()
+    }
+}
+
+test "connection descriptor shares a poll batch with another socket" {
+    provide { std.os.Libc } {
+        let (fd, peer) = std.os.unix_pair_nonblocking()?
+        defer std.os.close_quiet(move peer)
+        let c = test_conn(move fd)
+        defer c.close()
+        let (other, writer) = std.os.unix_pair_nonblocking()?
+        defer std.os.close_quiet(move other)
+        defer std.os.close_quiet(move writer)
+        let fds = std.os.poll_batch_fd(c.borrow_fd(), std.os.POLLIN)
+        fds.items[1] = std.os.PollFd.new(other.borrow(), std.os.POLLIN)
+        std.os.send_all(writer, [1])?
+        assert std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(2), -1)? == 1
+        assert fds.items[0].revents == 0
+        assert (fds.items[1].revents & std.os.POLLIN) != 0
+        write_message(peer, test_signal(1))?
+        assert std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(2), -1)? == 2
+        assert (fds.items[0].revents & std.os.POLLIN) != 0
+        assert c.try_receive()? == .Some(test_signal(1))
+    }
+}
+
+test "zero timeout preserves partial headers and bodies" {
+    provide { std.os.Libc } {
+        let (fd, peer) = std.os.unix_pair_nonblocking()?
+        defer std.os.close_quiet(move peer)
+        let c = test_conn(move fd)
+        defer c.close()
+        let message = test_signal(1)
+        let bytes = message.encode()?
+        std.os.send_all(peer, bytes[0..8])?
+        assert c.try_receive()?.is_none()
+        assert c.rx.len() == 8
+        std.os.send_all(peer, bytes[8..bytes.len() - 1])?
+        assert c.try_receive()?.is_none()
+        assert c.rx.len() == bytes.len() - 1
+        std.os.send_all(peer, bytes[bytes.len() - 1..bytes.len()])?
+        assert c.try_receive()? == .Some(message)
+        assert c.rx.is_empty()
+    }
+}
+
+test "coalesced frames drain even when the descriptor is no longer readable" {
+    provide { std.os.Libc } {
+        let (fd, peer) = std.os.unix_pair_nonblocking()?
+        defer std.os.close_quiet(move peer)
+        let c = test_conn(move fd)
+        defer c.close()
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_bytes(test_signal(1).encode()?)
+        bytes.push_bytes(test_signal(2).encode()?)
+        std.os.send_all(peer, bytes.view_of())?
+        assert c.try_receive()? == .Some(test_signal(1))
+        let fds = std.os.poll_batch_fd(c.borrow_fd(), std.os.POLLIN)
+        assert std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), 0)? == 0
+        assert c.try_receive()? == .Some(test_signal(2))
+        assert c.try_receive()?.is_none()
+    }
+}
+
+test "next with zero timeout reads a signal already on the socket" {
+    provide { std.os.Libc } {
+        let (fd, peer) = std.os.unix_pair_nonblocking()?
+        defer std.os.close_quiet(move peer)
+        let c = test_conn(move fd)
+        defer c.close()
+        write_message(peer, test_signal(1))?
+        assert c.next(0)? == .Some(test_signal(1))
+    }
+}
+
+test "asynchronous receive exposes returns and remote errors" {
+    provide { std.os.Libc } {
+        let (fd, peer) = std.os.unix_pair_nonblocking()?
+        defer std.os.close_quiet(move peer)
+        let c = test_conn(move fd)
+        defer c.close()
+        let serial = c.send(Message.call(bus_method("ListNames"), []))?
+        write_message(peer, test_return(2, serial))?
+        assert c.try_receive()? == .Some(test_return(2, serial))
+        let error = Message { kind: .Error, serial: 3, reply_serial: serial,
+            error_name: "org.test.Error", body: [.Str("denied")] }
+        write_message(peer, error)?
+        assert c.try_receive()? == .Some(error)
+    }
+}
+
+test "synchronous calls preserve pending messages in arrival order" {
+    provide { std.os.Libc } {
+        let (fd, peer) = std.os.unix_pair_nonblocking()?
+        defer std.os.close_quiet(move peer)
+        let c = test_conn(move fd)
+        defer c.close()
+        // Preload a server transcript; call sends serial 1 and waits for the matching reply.
+        write_message(peer, test_signal(1))?
+        write_message(peer, test_return(2, 99))?
+        write_message(peer, test_signal(3))?
+        write_message(peer, test_return(4, 1))?
+        assert c.call(Message.call(bus_method("ListNames"), []), 1000)? == test_return(4, 1)
+        assert c.try_receive()? == .Some(test_signal(1))
+        assert c.try_receive()? == .Some(test_return(2, 99))
+        assert c.try_receive()? == .Some(test_signal(3))
+        assert c.queued_bytes == 0
+    }
+}
+
+test "pending message count is bounded and overflow is explicit" {
+    provide { std.os.Libc } {
+        let (fd, peer) = std.os.unix_pair_nonblocking()?
+        defer std.os.close_quiet(move peer)
+        let c = test_conn(move fd, Limits { max_queued_messages: 1 })
+        defer c.close()
+        write_message(peer, test_signal(1))?
+        write_message(peer, test_signal(2))?
+        assert (try c.call(Message.call(bus_method("ListNames"), []), 1000)) == .Err(Error.QueueFull)
+        assert c.queue.len() == 1
+        assert c.try_receive()? == .Some(test_signal(1))
+        assert c.queued_bytes == 0
+    }
+}
+
+test "pending wire byte limit accepts its boundary and is released on drain" {
+    provide { std.os.Libc } {
+        let bytes = test_signal(1).encode()?.len()
+        let (fd, peer) = std.os.unix_pair_nonblocking()?
+        defer std.os.close_quiet(move peer)
+        let c = test_conn(move fd, Limits { max_queued_bytes: bytes })
+        defer c.close()
+        for serial in 1..=2 {
+            write_message(peer, test_signal(1))?
+            write_message(peer, test_return(2, serial.to_u32()))?
+            let _ = c.call(Message.call(bus_method("ListNames"), []), 1000)?
+            assert c.queued_bytes == bytes
+            assert c.try_receive()? == .Some(test_signal(1))
+            assert c.queued_bytes == 0
+        }
+    }
+}
+
+test "pending byte overflow is independent of the count limit" {
+    provide { std.os.Libc } {
+        let bytes = test_signal(1).encode()?.len()
+        let (fd, peer) = std.os.unix_pair_nonblocking()?
+        defer std.os.close_quiet(move peer)
+        let c = test_conn(move fd, Limits { max_queued_bytes: bytes - 1 })
+        defer c.close()
+        write_message(peer, test_signal(1))?
+        assert (try c.call(Message.call(bus_method("ListNames"), []), 1000)) == .Err(Error.QueueFull)
+        assert c.queue.is_empty()
+        assert c.queued_bytes == 0
+    }
+}
+
+test "oversized incoming frame is rejected from its fixed header" {
+    provide { std.os.Libc } {
+        let bytes = test_signal(1).encode()?
+        let (fd, peer) = std.os.unix_pair_nonblocking()?
+        defer std.os.close_quiet(move peer)
+        let c = test_conn(move fd, Limits { max_message_bytes: bytes.len() - 1 })
+        defer c.close()
+        std.os.send_all(peer, bytes[0..16])?
+        assert (try c.try_receive()) == .Err(Error.Wire(WireError.TooLarge))
+        assert c.rx.len() == 16
+    }
+}
+
+test "a complete frame is delivered before reporting peer closure" {
+    provide { std.os.Libc } {
+        let (fd, peer) = std.os.unix_pair_nonblocking()?
+        defer std.os.close_quiet(move peer)
+        let c = test_conn(move fd)
+        defer c.close()
+        write_message(peer, test_signal(1))?
+        let _ = std.os.Libc.shutdown(peer.borrow().raw_fd(), 1)?
+        assert c.try_receive()? == .Some(test_signal(1))
+        assert (try c.try_receive()) == .Err(Error.Closed)
+    }
+}
+
+test "truncated frames report closure rather than blocking" {
+    provide { std.os.Libc } {
+        let (fd, peer) = std.os.unix_pair_nonblocking()?
+        defer std.os.close_quiet(move peer)
+        let c = test_conn(move fd)
+        defer c.close()
+        let bytes = test_signal(1).encode()?
+        std.os.send_all(peer, bytes[0..8])?
+        let _ = std.os.Libc.shutdown(peer.borrow().raw_fd(), 1)?
+        assert c.try_receive()?.is_none()
+        assert (try c.try_receive()) == .Err(Error.Closed)
+    }
+}
+
+test "synchronous remote errors retain queued signals" {
+    provide { std.os.Libc } {
+        let (fd, peer) = std.os.unix_pair_nonblocking()?
+        defer std.os.close_quiet(move peer)
+        let c = test_conn(move fd)
+        defer c.close()
+        write_message(peer, test_signal(1))?
+        write_message(peer, Message { kind: .Error, serial: 2, reply_serial: 1,
+            error_name: "org.test.Denied", body: [.Str("denied")] })?
+        let result = try c.call(Message.call(bus_method("ListNames"), []), 1000)
+        assert result == .Err(Error.Remote { name: "org.test.Denied", message: "denied" })
+        assert c.try_receive()? == .Some(test_signal(1))
+    }
+}
+
+test "interactive authorization flag survives the wire codec" {
+    let m = Message.call(bus_method("ListNames"), [])
+    m.serial = 1
+    m.flags = ALLOW_INTERACTIVE_AUTHORIZATION | NO_AUTO_START
+    let back = decode(m.encode()?)?
+    assert back.flags == 6
+}
+
+
+test "zero wait reads at most one chunk of a large frame" {
+    provide { std.os.Libc } {
+        let (fd, peer) = std.os.unix_pair_nonblocking()?
+        defer std.os.close_quiet(move peer)
+        let c = test_conn(move fd)
+        defer c.close()
+        let payload = ""
+        for _ in 0..READ_CHUNK + 100 { payload.push("x") }
+        let message = test_signal(1)
+        message.body = [.Str(payload)]
+        write_message(peer, message)?
+        assert c.try_receive()?.is_none()
+        assert c.rx.len() == READ_CHUNK
+        assert c.try_receive()? == .Some(message)
+    }
+}
+
+test "next discards stale replies queued by a synchronous call" {
+    provide { std.os.Libc } {
+        let (fd, peer) = std.os.unix_pair_nonblocking()?
+        defer std.os.close_quiet(move peer)
+        let c = test_conn(move fd)
+        defer c.close()
+        write_message(peer, test_return(1, 99))?
+        write_message(peer, test_signal(2))?
+        write_message(peer, test_return(3, 1))?
+        let _ = c.call(Message.call(bus_method("ListNames"), []), 1000)?
+        assert c.next(1000)? == .Some(test_signal(2))
+        assert c.queued_bytes == 0
+    }
+}
+
+test "send to a closed peer returns an error without SIGPIPE" {
+    provide { std.os.Libc } {
+        let (fd, peer) = std.os.unix_pair_nonblocking()?
+        defer std.os.close_quiet(move peer)
+        let c = test_conn(move fd)
+        defer c.close()
+        let _ = std.os.Libc.shutdown(peer.borrow().raw_fd(), 2)?
+        assert (try c.send(Message.call(bus_method("ListNames"), []))).is_err()
+    }
+}
+
+test "a timed receive expires on an idle nonblocking socket" {
+    provide { std.os.Libc } {
+        let (fd, peer) = std.os.unix_pair_nonblocking()?
+        defer std.os.close_quiet(move peer)
+        let c = test_conn(move fd)
+        defer c.close()
+        assert c.receive(1)?.is_none()
+        assert (try c.call(Message.call(bus_method("ListNames"), []), 1)) == .Err(Error.Timeout)
+    }
+}
+
+test "UDisks managed object signatures and mount paths round trip" {
+    let properties = sv_dict([
+        sv("Size", .U64(9_223_372_036_854_775_809)),
+        sv("HintAuto", .Bool(true)),
+        sv("MountPoints", .Array(Array { elem: "ay", items: [byte_array([47, 109, 110, 116, 0])] })),
+    ])
+    let interfaces = Value.Dict(Dict { key: "s", value: "a{sv}", entries: [
+        DictEntry { key: .Str("org.freedesktop.UDisks2.Filesystem"), value: properties },
+    ] })
+    let objects = Value.Dict(Dict { key: "o", value: "a{sa{sv}}", entries: [
+        DictEntry { key: .Path("/org/freedesktop/UDisks2/block_devices/test"), value: interfaces },
+    ] })
+    let m = Message { kind: .Return, serial: 1, reply_serial: 1, body: [objects] }
+    assert m.signature() == "a{oa{sa{sv}}}"
+    assert decode(m.encode()?)? == m
+}
+
+
+test "send backpressure has a deadline and poisons partial output" {
+    provide { std.os.Libc } {
+        let (fd, peer) = std.os.unix_pair_nonblocking()?
+        defer std.os.close_quiet(move peer)
+        let c = test_conn(move fd)
+        defer c.close()
+        let chunk = Vec.filled<u8>(65_536, 0)
+        loop {
+            let wrote = try { std.os.send(c.fd, chunk)? } catch {
+                std.os.Errno { code } => { assert code == std.os.EAGAIN; break },
+            }
+            assert wrote > 0
+        }
+        assert (try c.send(Message.call(bus_method("ListNames"), []), 5)) == .Err(Error.Timeout)
+        assert (try c.try_receive()) == .Err(Error.Closed)
+        assert (try c.send(Message.call(bus_method("ListNames"), []))) == .Err(Error.Closed)
+    }
+}
+
+test "call deadline also bounds sending to a stalled peer" {
+    provide { std.os.Libc } {
+        let (fd, peer) = std.os.unix_pair_nonblocking()?
+        defer std.os.close_quiet(move peer)
+        let c = test_conn(move fd)
+        defer c.close()
+        let chunk = Vec.filled<u8>(65_536, 0)
+        loop {
+            let wrote = try { std.os.send(c.fd, chunk)? } catch {
+                std.os.Errno { code } => { assert code == std.os.EAGAIN; break },
+            }
+            assert wrote > 0
+        }
+        assert (try c.call(Message.call(bus_method("ListNames"), []), 5)) == .Err(Error.Timeout)
+        assert c.unusable
+    }
+}
