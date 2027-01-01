@@ -1,0 +1,81 @@
+namespace dbus
+
+// Run through `sh tests/dbus-private.sh`. Bare `blood test` skips these tests when the
+// dedicated address is absent; these never fall back to the host system/session bus.
+priv fn drain_startup(mut c: Conn) needs { std.os.Libc } fails { Error } {
+    while c.try_receive()?.is_some() {}
+}
+
+test "private bus authenticates and supports poll driven asynchronous replies" {
+    provide { std.os.Libc, std.sys.SystemEnv } {
+        let .Some(address) = std.sys.Env.var("DBUS_TEST_BUS_ADDRESS") else { std.test.skip("run sh tests/dbus-private.sh"); return }
+        let c = Conn.open(socket_path(address)?, Limits { max_message_bytes: 1_048_576 })?
+        defer c.close()
+        assert c.name.starts_with(":")
+        drain_startup(mut c)?
+        let request = Message.call(bus_method("GetId"), [])
+        request.flags = ALLOW_INTERACTIVE_AUTHORIZATION
+        let serial = c.send(move request)?
+        let fds = std.os.poll_batch_fd(c.borrow_fd(), std.os.POLLIN)
+        assert std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), 1000)? > 0
+        let .Some(reply) = c.receive(1000)? else { assert false; return }
+        assert reply.kind == .Return
+        assert reply.reply_serial == serial
+        assert !(reply.first_str() ?? "").is_empty()
+        let names = c.invoke(bus_method("ListNames"), [], 1000)?
+        assert (names[0].as_strs() ?? []).contains(BUS_NAME)
+    }
+}
+
+test "private bus subscriptions preserve signals during calls and can be removed" {
+    provide { std.os.Libc, std.sys.SystemEnv } {
+        let .Some(address) = std.sys.Env.var("DBUS_TEST_BUS_ADDRESS") else { std.test.skip("run sh tests/dbus-private.sh"); return }
+        let c = Conn.open(socket_path(address)?)?
+        defer c.close()
+        let sender = Conn.open(socket_path(address)?)?
+        defer sender.close()
+        let rule = "type='signal',sender='${sender.name}',interface='org.test.Events'"
+        c.add_match(rule)?
+        drain_startup(mut c)?
+        let _ = sender.send(Message { kind: .Signal, path: "/test",
+            interface: "org.test.Events", member: "Changed", body: [.U32(1)] })?
+        let _ = sender.send(Message { kind: .Signal, path: "/test",
+            interface: "org.test.Events", member: "Changed", body: [.U32(2)] })?
+        // Barrier on the sending connection: the bus routed both signals before the next call.
+        let _ = sender.invoke(bus_method("GetId"), [], 1000)?
+        let _ = c.invoke(bus_method("GetId"), [], 1000)?
+        for i in 1..=2 {
+            let .Some(signal) = c.try_receive()? else { assert false; return }
+            assert signal.kind == .Signal
+            assert signal.sender == sender.name
+            assert signal.body == [.U32(i.to_u32())]
+        }
+        assert c.queued_bytes == 0
+        c.remove_match(rule)?
+        let _ = sender.send(Message { kind: .Signal, path: "/test",
+            interface: "org.test.Events", member: "Changed", body: [.U32(3)] })?
+        let _ = sender.invoke(bus_method("GetId"), [], 1000)?
+        let _ = c.invoke(bus_method("GetId"), [], 1000)?
+        assert c.try_receive()?.is_none()
+    }
+}
+
+test "private bus delivers filtered name owner changes" {
+    provide { std.os.Libc, std.sys.SystemEnv } {
+        let .Some(address) = std.sys.Env.var("DBUS_TEST_BUS_ADDRESS") else { std.test.skip("run sh tests/dbus-private.sh"); return }
+        let c = Conn.open(socket_path(address)?)?
+        defer c.close()
+        let owner = Conn.open(socket_path(address)?)?
+        defer owner.close()
+        let name = "org.test.DuxkieFixture"
+        c.add_match("type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='$name'")?
+        drain_startup(mut c)?
+        let _ = owner.invoke(bus_method("RequestName"), [.Str(name.clone()), .U32(0)], 1000)?
+        let .Some(acquired) = c.receive(1000)? else { assert false; return }
+        assert acquired.member == "NameOwnerChanged"
+        assert acquired.body == [.Str(name.clone()), .Str(""), .Str(owner.name.clone())]
+        let _ = owner.invoke(bus_method("ReleaseName"), [.Str(name.clone())], 1000)?
+        let .Some(released) = c.receive(1000)? else { assert false; return }
+        assert released.body == [.Str(name.clone()), .Str(owner.name.clone()), .Str("")]
+    }
+}

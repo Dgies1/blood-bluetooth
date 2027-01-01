@@ -11,10 +11,10 @@ test "hex_of encodes each byte" {
     assert hex_of("1000") == "31303030"
 }
 
-/// Live: needs a system bus at the default socket. Skips quietly when there is none.
+/// Live: uses the configured system bus. Skips quietly when there is none.
 test "system bus says Hello and lists names" {
-    provide { std.os.Libc } {
-        let c = try { Conn.open("/run/dbus/system_bus_socket")? } catch {
+    provide { std.os.Libc, std.sys.SystemEnv } {
+        let c = try { Conn.system()? } catch {
             Error.Io(_) => return,
             e => fail e,
         }

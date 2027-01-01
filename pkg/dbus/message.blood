@@ -14,6 +14,10 @@ pub enum Kind {
 pub const NO_REPLY_EXPECTED: u8 = 1
 /// Header flag: do not start the destination service.
 pub const NO_AUTO_START: u8 = 2
+/// Header flag: allow the destination to request interactive authorization (for manual actions).
+/// Automatic/background operations should leave this unset and use the service's noninteractive
+/// option as well, when available (for example UDisks' `auth.no_user_interaction`).
+pub const ALLOW_INTERACTIVE_AUTHORIZATION: u8 = 4
 
 /// One D-Bus message. Empty strings and a `0` `reply_serial` mean the header field is absent.
 @derive(Eq, Show)
